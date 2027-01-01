@@ -283,6 +283,7 @@ impl<'a> Layout<'a> {
                 title: title.clone(),
                 level: *level,
                 page: map.page(*offset),
+                destination: crate::pdf::Destination::Epub(*offset),
             })
             .collect();
         let dims = vec![(spec.w as f64, spec.h as f64); map.starts.len()];

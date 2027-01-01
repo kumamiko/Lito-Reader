@@ -9,9 +9,14 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
     let mut p = PaintUi::new(app, buf);
     let c = p.palette;
     let d = |n| app.d(n);
+    let opening = app.opening.is_some() || app.panel == Panel::Password;
     p.rect(
         bx(0, 0, app.w, app.h),
-        if app.book.is_some() { c.paper } else { c.bg },
+        if app.book.is_some() || opening {
+            c.paper
+        } else {
+            c.bg
+        },
     );
     if matches!(app.panel, Panel::Clear | Panel::Help) {
         modal(&mut p);
@@ -19,7 +24,7 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
     }
     if let Some(book) = &app.book {
         reader(&mut p, book)
-    } else {
+    } else if !opening {
         home(&mut p)
     }
     if app.panel.edit() && app.panel != Panel::Filter {
@@ -643,11 +648,7 @@ fn pages(p: &mut PaintUi, b: &Document) {
         p.rect(bx(sw - 1, a.y, 1, a.h), c.line);
         let header = d(46);
         let side = bx(0, a.y + header, sw - 1, a.h - header);
-        let index = if b.toc.is_empty() {
-            Some(v.current())
-        } else {
-            b.toc.iter().rposition(|s| s.page <= v.current())
-        };
+        let index = b.current_chapter();
         let total = if b.toc.is_empty() {
             v.pages.len()
         } else {

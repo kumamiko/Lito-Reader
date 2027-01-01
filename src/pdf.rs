@@ -33,7 +33,14 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
 };
+#[derive(Clone, Copy)]
+pub enum Destination {
+    Page,
+    Pdf(hayro::kurbo::Point),
+    Epub(usize),
+}
 pub struct Chapter {
+    pub destination: Destination,
     pub title: String,
     pub page: usize,
     pub level: usize,
@@ -174,12 +181,45 @@ fn outline(pdf: &Pdf) -> Option<Vec<Chapter>> {
         .enumerate()
         .filter_map(|(i, p)| Some((p.raw().obj_id()?, i)))
         .collect();
-    let page_of = |ar: Array| match ar.raw_iter().next()? {
-        MaybeRef::Ref(r) => ids.get(&r.into()).copied(),
-        MaybeRef::NotRef(Object::Number(n)) => usize::try_from(n.as_i64())
-            .ok()
-            .filter(|i| *i < pdf.pages().len()),
-        _ => None,
+    let page_of = |ar: Array| {
+        let mut args = ar.raw_iter();
+        let index = match args.next()? {
+            MaybeRef::Ref(r) => ids.get(&r.into()).copied(),
+            MaybeRef::NotRef(Object::Number(n)) => usize::try_from(n.as_i64())
+                .ok()
+                .filter(|i| *i < pdf.pages().len()),
+            _ => None,
+        }?;
+        let page = &pdf.pages()[index];
+        let kind = args.next();
+        let mut number = || match args.next()? {
+            MaybeRef::NotRef(Object::Number(n)) if n.as_f64().is_finite() => Some(n.as_f64()),
+            _ => None,
+        };
+        // Preserve the page target even if its optional coordinates are absent.
+        let (left, top) = match kind {
+            Some(MaybeRef::NotRef(Object::Name(name))) => match name.as_str() {
+                "XYZ" => (number(), number()),
+                "FitH" | "FitBH" => (None, number()),
+                "FitR" => {
+                    let left = number();
+                    let _bottom = number();
+                    let _right = number();
+                    (left, number())
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        let dest = if let Some(y) = top {
+            let crop = page.crop_box();
+            let x = left.unwrap_or((crop.x0 + crop.x1) / 2.);
+            let point = page.initial_transform(true).to_kurbo() * hayro::kurbo::Point::new(x, y);
+            Destination::Pdf(point)
+        } else {
+            Destination::Page
+        };
+        Some((index, dest))
     };
     let mut named = HashMap::new();
     if let Some(dest) = root.get::<Dict>("Dests") {
@@ -266,9 +306,10 @@ fn outline(pdf: &Pdf) -> Option<Vec<Chapter>> {
             Some(Object::String(k)) => named.get(k.as_bytes()).copied(),
             _ => None,
         };
-        if let Some(page) = p {
+        if let Some((page, destination)) = p {
             chapters.push(Chapter {
                 page,
+                destination,
                 title: title(t.as_bytes()),
                 level,
             })

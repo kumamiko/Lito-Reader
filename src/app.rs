@@ -93,6 +93,7 @@ pub struct Book {
     pub path: PathBuf,
     pub view: View,
     pub toc: Vec<Chapter>,
+    selected_chapter: Option<usize>,
     pub tiles: Vec<Tile>,
     pub cache: VecDeque<(Tile, Option<Pixmap>)>,
     pub used: usize,
@@ -147,6 +148,14 @@ impl Book {
         self.refresh_for(false);
     }
     fn refresh_for(&mut self, resizing: bool) {
+        if let Some(index) = self.selected_chapter
+            && self
+                .toc
+                .get(index)
+                .is_none_or(|c| c.page != self.view.current())
+        {
+            self.selected_chapter = None;
+        }
         if let Some(map) = &mut self.epub {
             map.moved(self.view.current());
         }
@@ -197,6 +206,56 @@ impl Book {
             updated: now(),
             position: self.view.position(),
             progress: (self.view.progress() * 100.).round() / 100.,
+        }
+    }
+    pub fn current_chapter(&self) -> Option<usize> {
+        let page = self.view.current();
+        if self.toc.is_empty() {
+            return Some(page);
+        }
+        self.selected_chapter
+            .or_else(|| self.toc.iter().rposition(|c| c.page <= page))
+    }
+    fn select_chapter(&mut self, index: usize) {
+        // A row identifies a chapter, not a page. Only the fallback list is 1:1.
+        let Some(chapter) = self.toc.get(index) else {
+            if self.toc.is_empty() && index < self.view.pages.len() {
+                self.view.go(index);
+            }
+            return;
+        };
+        let page = chapter.page;
+        self.selected_chapter = Some(index);
+        self.view.go(page);
+        match chapter.destination {
+            pdf::Destination::Epub(offset) => {
+                // Preserve the exact fragment even when a resize is already
+                // paginating the document at a different column width.
+                if let Some(map) = &mut self.epub {
+                    map.restore(offset);
+                }
+            }
+            pdf::Destination::Pdf(point) => {
+                let v = &mut self.view;
+                let (w, h) = v.dims[page];
+                let p = pdf::turn(v.rot, w, h) * point;
+                let (rw, rh) = if v.rot % 2 == 0 { (w, h) } else { (h, w) };
+                let r = v.rect(page);
+                let x = r.x + ((p.x / rw).clamp(0., 1.) * r.w as f64).round() as i32;
+                let y = ((p.y / rh).clamp(0., 1.) * r.h as f64).round() as i32;
+                let margin = (14. * v.dpi).round() as i32;
+                // Keep a fully visible page in place. Scroll large pages just
+                // far enough to put the heading near the top of the viewport.
+                let dy = y.min((r.h + 2 * margin - v.area.h).max(0));
+                let dx = if x < v.area.x || x >= v.area.right() {
+                    x - v.area.x - v.area.w / 2
+                } else {
+                    0
+                };
+                v.scroll(v.y + i64::from(dy), v.pan + dx);
+                v.focus_page(page);
+            }
+            pdf::Destination::Page => (),
         }
     }
     pub fn hit_rects(&self) -> Vec<Box2> {
@@ -307,6 +366,16 @@ impl App {
     }
     pub fn is_epub(&self) -> bool {
         self.book.as_ref().is_some_and(|b| b.epub.is_some())
+    }
+    pub fn first_frame_ready(&self) -> bool {
+        // A password prompt or an error must be shown as soon as it arrives.
+        self.opening.is_none()
+            && self.book.as_ref().is_none_or(|b| {
+                b.requested.is_none()
+                    && b.tiles
+                        .iter()
+                        .all(|t| b.cache.iter().any(|(key, _)| key == t))
+            })
     }
     pub fn arrow(&self, right: bool) -> Action {
         if right != self.book.as_ref().is_some_and(|b| b.view.rtl()) {
@@ -556,6 +625,7 @@ impl App {
                         path: p.path,
                         view,
                         toc: info.toc,
+                        selected_chapter: None,
                         tiles: vec![],
                         cache: VecDeque::new(),
                         used: 0,
@@ -829,19 +899,21 @@ impl App {
                 if self.sidebar
                     && let Some(b) = &self.book
                 {
-                    let page = b.view.current();
-                    let i = if b.toc.is_empty() {
-                        page
-                    } else {
-                        b.toc.iter().rposition(|c| c.page <= page).unwrap_or(0)
-                    };
+                    let i = b.current_chapter().unwrap_or(0);
                     self.toc_y =
                         (i as i32 * self.d(36) - self.area().h / 3).clamp(0, self.toc_max())
                 }
             }
             Go if self.book.is_some() => self.panel(Panel::Page),
             Find if self.book.is_some() => self.panel(Panel::Search),
-            Jump(i) | Select(i) => self.change(|v| v.go(i)),
+            Jump(i) => self.change(|v| v.go(i)),
+            Select(index) => {
+                if let Some(b) = &mut self.book {
+                    b.select_chapter(index);
+                    b.refresh();
+                    self.dirty = true;
+                }
+            }
             Prev => self.change(|v| v.turn(-1)),
             Next => self.change(|v| v.turn(1)),
             Minus => self.zoom(1. / 1.15, Option::None),

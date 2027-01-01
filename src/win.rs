@@ -48,6 +48,7 @@ const FONTPICK: u32 = WM_APP + 13;
 const SAVE: usize = 1;
 const FLASH: usize = 2;
 const SELECT_SCROLL: usize = 3;
+const STARTUP: usize = 4;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -402,10 +403,17 @@ impl Host {
             }
             .to_owned();
         }
-        let caption = self.a.book.as_ref().map_or_else(
-            || TITLE.into(),
-            |b| format!("{}  —  {TITLE}", history::name(&b.path)),
-        );
+        let caption = self
+            .a
+            .book
+            .as_ref()
+            .map(|b| &b.path)
+            .or_else(|| self.a.opening.as_ref().map(|p| &p.path))
+            .or(self.a.locked.as_ref())
+            .map_or_else(
+                || TITLE.into(),
+                |path| format!("{}  —  {TITLE}", history::name(path)),
+            );
         if self.caption != caption {
             SetWindowTextW(self.hwnd, wide(&caption).as_ptr());
             self.caption = caption
@@ -825,6 +833,10 @@ impl Host {
         }
         if editing {
             return false;
+        }
+        if self.a.book.is_none() && self.a.opening.is_some() {
+            // Enter must not open the invisible first history item.
+            return true;
         }
         if self.a.book.is_none() {
             match key {
@@ -1403,7 +1415,7 @@ pub fn run() {
             WS_EX_ACCEPTFILES,
             class,
             wide(TITLE).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | if cfg.maximized { WS_MAXIMIZE } else { 0 },
             start.x,
             start.y,
             start.w,
@@ -1443,23 +1455,37 @@ pub fn run() {
         };
         state.update_icons(GetDpiForWindow(hwnd).max(96));
         HOST.with(|h| *h.borrow_mut() = Some(state));
-        with_host(|h| h.theme());
         DragAcceptFiles(hwnd, 1);
-        ShowWindow(
-            hwnd,
-            if cfg.maximized {
-                SW_SHOWMAXIMIZED
-            } else {
-                SW_SHOWNORMAL
-            },
-        );
+        // Opening from Explorer starts in the hidden window at its final size.
+        // Continue processing READY messages normally instead of blocking on I/O.
         with_host(|h| {
+            h.theme();
             h.resize();
             if let Some(path) = std::env::args_os().nth(1) {
                 h.start(path.into(), String::new());
             }
         });
-        UpdateWindow(hwnd);
+        let reveal = || {
+            ShowWindow(
+                hwnd,
+                if cfg.maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
+            with_host(|h| {
+                if !h.edit.is_null() {
+                    SetFocus(h.edit);
+                }
+            });
+            UpdateWindow(hwnd);
+        };
+        let mut waiting = with_host(|h| h.a.opening.is_some()).unwrap_or(false)
+            && SetTimer(hwnd, STARTUP, 120, None) != 0;
+        if !waiting {
+            reveal();
+        }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -1473,6 +1499,16 @@ pub fn run() {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if waiting
+                && msg.hwnd == hwnd
+                && ((msg.message == WM_TIMER && msg.wParam == STARTUP)
+                    || (msg.message == READY
+                        && with_host(|h| h.a.first_frame_ready()).unwrap_or(true)))
+            {
+                waiting = false;
+                KillTimer(hwnd, STARTUP);
+                reveal();
+            }
         }
         HOST.with(|h| {
             h.borrow_mut().take();

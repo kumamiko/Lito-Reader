@@ -806,7 +806,7 @@ fn epub2_and_3_toc_spine_images_and_search() {
         assert!(pier > 1 && pier < last - 1);
         assert_eq!(b.toc[2].page, last);
         assert_eq!(b.view.zoom, Zoom::Page);
-        a.act(Action::Select(last - 1));
+        a.act(Action::Jump(last - 1));
         wait(&mut a);
         let b = a.book.as_ref().unwrap();
         let pixels = b
@@ -1719,4 +1719,161 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
     a.edit(Change::Clear);
     a.flush().unwrap();
     assert!(History::read(&path).unwrap().recent.is_empty());
+}
+
+fn click_toc_row(a: &mut App, index: usize) {
+    let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+    let layout = crate::ui::render(a, &mut pixels);
+    let row = layout.rect(Action::Select(index));
+    assert!(row.w > 0 && row.h > 0);
+    let act = layout.at(row.x + row.w / 2, row.y + row.h / 2);
+    assert_eq!(act, Action::Select(index));
+    a.act(act);
+}
+
+#[test]
+fn regression_pdf_outline_click_uses_the_destination_not_the_row() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    loaded(&mut a, t.0.join("outline.pdf"), sample(8));
+    a.act(Action::Sidebar);
+    for mode in [
+        Action::Pair(false),
+        Action::Pair(true),
+        Action::Direction(true),
+    ] {
+        a.act(mode);
+        a.act(Action::Jump(6));
+        click_toc_row(&mut a, 0);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.toc[0].page, 1);
+        assert_eq!(b.view.current(), 1);
+    }
+    a.book.as_mut().unwrap().toc.clear();
+    click_toc_row(&mut a, 4);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 4);
+}
+
+#[test]
+fn regression_epub_outline_click_survives_the_sidebar_reflow() {
+    let t = Temp::new();
+    for v3 in [false, true] {
+        let mut a = App::new(t.0.join("history.json"), false);
+        a.resize(1050, 720, 1.);
+        loaded(&mut a, t.0.join(format!("book{v3}.epub")), epub_fixture(v3));
+        a.act(Action::Sidebar);
+        assert!(a.book.as_ref().unwrap().requested.is_some());
+        // Click a nested XHTML anchor before new page numbers have arrived.
+        click_toc_row(&mut a, 1);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(b.toc[1].page > 1);
+        assert_eq!(b.view.current(), b.toc[1].page);
+        let offset = b.record().epub_offset;
+        a.act(Action::Direction(true));
+        a.act(Action::Plus);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.current(), b.toc[1].page);
+        assert_eq!(b.record().epub_offset, offset);
+        click_toc_row(&mut a, 2);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.current(), b.toc[2].page);
+        assert_eq!(b.view.current() + 1, b.view.pages.len());
+        a.act(Action::Sidebar);
+        wait(&mut a);
+        assert_eq!(a.book.as_ref().unwrap().view.progress(), 100.);
+    }
+}
+
+#[test]
+fn regression_opening_first_document_never_paints_history_or_home_hit_targets() {
+    let t = Temp::new();
+    for ext in ["pdf", "epub"] {
+        let mut a = App::new(t.0.join("history.json"), ext == "epub");
+        a.lib.data.apply(Change::Book(Entry {
+            path: t.0.join("private-history.pdf"),
+            ..Default::default()
+        }));
+        let f = t.0.join(format!("startup.{ext}"));
+        fs::write(
+            &f,
+            if ext == "epub" {
+                epub_fixture(true)
+            } else {
+                sample(4)
+            },
+        )
+        .unwrap();
+        assert!(a.first_frame_ready());
+        a.open(f, String::new(), || {});
+        assert!(!a.first_frame_ready());
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let l = crate::ui::render(&a, &mut buf);
+        assert!(!l.labels.iter().any(|l| l.text.contains("private-history")));
+        assert!(!l.zones.iter().any(|(_, a)| matches!(
+            a,
+            Action::Book(_) | Action::Remove(_) | Action::Clear | Action::Format(_)
+        )));
+        wait(&mut a);
+        assert!(a.first_frame_ready());
+        let l = crate::ui::render(&a, &mut buf);
+        assert!(l.rect(Action::Canvas).w > 0);
+    }
+}
+
+#[test]
+fn outline_named_and_direct_targets_can_share_a_pdf_page() {
+    let doc = make_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R /Dests << /middle [3 0 R /FitH 500] >> >>"
+            .into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 400 1000] /Contents 7 0 R >>"
+            .into(),
+        "<< /Type /Outlines /First 5 0 R /Last 6 0 R /Count 2 >>".into(),
+        "<< /Title (start) /Parent 4 0 R /Next 6 0 R /Dest [3 0 R /XYZ null 800 null] >>".into(),
+        "<< /Title (middle) /Parent 4 0 R /Prev 5 0 R /A << /S /GoTo /D /middle >> >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+    ]);
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.resize(1040, 620, 1.);
+    loaded(&mut a, t.0.join("sections.pdf"), doc);
+    a.act(Action::Sidebar);
+    a.act(Action::FitWidth);
+    for (index, fraction) in [(0, 0.2), (1, 0.5), (0, 0.2)] {
+        click_toc_row(&mut a, index);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.current(), 0);
+        assert_eq!(b.current_chapter(), Some(index));
+        assert!((b.view.position().in_page - fraction).abs() < 0.002);
+    }
+    a.act(Action::FitPage);
+    click_toc_row(&mut a, 1);
+    let v = &a.book.as_ref().unwrap().view;
+    assert_eq!(v.rect(0), v.rect(0).intersect(v.area));
+}
+
+#[test]
+fn startup_password_prompt_and_failure_have_a_visible_exit() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.lib.data.apply(Change::Book(Entry {
+        path: t.0.join("private.pdf"),
+        ..Default::default()
+    }));
+    let mut buf = vec![0; (a.w * a.h * 4) as usize];
+    assert!(crate::ui::render(&a, &mut buf).rect(Action::Book(0)).w > 0);
+    a.panel(Panel::Password);
+    let l = crate::ui::render(&a, &mut buf);
+    assert!(a.first_frame_ready() && l.edit.w > 0 && l.rect(Action::Cancel).w > 0);
+    assert!(!l.labels.iter().any(|l| l.text.contains("private.pdf")));
+    a.act(Action::Cancel);
+    a.open(t.0.join("missing.epub"), String::new(), || {});
+    wait(&mut a);
+    let l = crate::ui::render(&a, &mut buf);
+    assert!(a.first_frame_ready() && !a.notice.is_empty());
+    assert!(l.rect(Action::Book(0)).w > 0);
 }
