@@ -73,6 +73,8 @@ pub struct View {
     pub dpi: f64,
     gap: i32,
     pub layout: ReadingLayout,
+    // A document has only two possible sets of displayed aspect ratios.
+    wide_limits: [Option<f64>; 2],
     focus: Option<usize>,
     anchor: Option<f64>,
 }
@@ -101,6 +103,7 @@ impl View {
             pages: Vec::new(),
             area,
             layout,
+            wide_limits: [None; 2],
             focus: None,
             anchor: None,
             y: 0,
@@ -134,7 +137,9 @@ impl View {
         }
         let old = self.position();
         let regroup = self.layout.paired != layout.paired
-            || (layout.paired && self.layout.cover != layout.cover);
+            || (layout.paired
+                && (self.layout.cover != layout.cover
+                    || self.layout.wide_alone != layout.wide_alone));
         let flip = self.rtl() != (layout.paired && layout.rtl);
         let i = old.page - 1;
         let x = self.rect(i).x;
@@ -156,34 +161,19 @@ impl View {
     pub fn rtl(&self) -> bool {
         self.layout.paired && self.layout.rtl
     }
-    // All page indices remain in source order. Calculate the two row members
-    // by parity, so a single-page book needs no second index or spare bitmaps.
+    // Each row starts strictly below the preceding one. Only partners share
+    // a top coordinate, so the page geometry doubles as our spread index.
     pub fn spread(&self, i: usize) -> std::ops::Range<usize> {
-        if !self.layout.paired || self.layout.cover && i == 0 {
-            return i..i + 1;
+        if self.layout.paired {
+            let y = self.pages[i].y;
+            if i > 0 && self.pages[i - 1].y == y {
+                return i - 1..i + 1;
+            }
+            if self.pages.get(i + 1).is_some_and(|p| p.y == y) {
+                return i..i + 2;
+            }
         }
-        let first = i - (i - usize::from(self.layout.cover)) % 2;
-        first..(first + 2).min(self.dims.len())
-    }
-    fn row_count(&self) -> usize {
-        if !self.layout.paired {
-            return self.dims.len();
-        }
-        let cover = usize::from(self.layout.cover);
-        cover + (self.dims.len() - cover).div_ceil(2)
-    }
-    fn first_in_row(&self, row: usize) -> usize {
-        if !self.layout.paired {
-            return row;
-        }
-        (2 * row).saturating_sub(usize::from(self.layout.cover))
-    }
-    fn row_index(&self, i: usize) -> usize {
-        if !self.layout.paired {
-            i
-        } else {
-            (i + usize::from(self.layout.cover)) / 2
-        }
+        i..i + 1
     }
     fn row_size(&self, i: usize) -> (i32, i32) {
         let row = self.spread(i);
@@ -201,6 +191,29 @@ impl View {
             self.gap
         }
     }
+    fn relative_wide_limit(&mut self) -> f64 {
+        let axis = usize::from(self.rot % 2);
+        if let Some(limit) = self.wide_limits[axis] {
+            return limit;
+        }
+        // Two narrow pages scanned together can still be taller than wide.
+        // Compare widths at equal height. The lower quartile tolerates a few
+        // unusually narrow inserts and books with alternating page formats.
+        let mut ratios: Vec<_> = (0..self.dims.len())
+            .map(|i| self.size(i))
+            .filter(|&(w, h)| w <= h)
+            .map(|(w, h)| w / h)
+            .collect();
+        let q = ratios.len() / 4;
+        let limit = if ratios.len() < 2 {
+            f64::INFINITY
+        } else {
+            let (_, narrow, _) = ratios.select_nth_unstable_by(q, f64::total_cmp);
+            *narrow * 1.5
+        };
+        self.wide_limits[axis] = Some(limit);
+        limit
+    }
     fn rebuild(&mut self) {
         self.pages.clear();
         self.focus = None;
@@ -211,19 +224,27 @@ impl View {
         let ah = (self.area.h - 2 * self.gap).max(50) as f64;
         let mut y = 0i64;
         self.max_pan = 0;
+        // Hayro includes the visible crop and intrinsic rotation. size() adds
+        // the reader's rotation. No screen dimensions enter the decision.
+        let separate = self.layout.paired && self.layout.wide_alone;
+        let limit = separate.then(|| self.relative_wide_limit());
+        let is_wide = |w: f64, h: f64| limit.is_some_and(|r| w > h || w / h >= r);
         let mut i = 0;
         while i < self.dims.len() {
-            let row = self.spread(i);
             let (w, h) = self.size(i);
-            let (w2, h2) = if row.len() == 2 {
-                self.size(i + 1)
-            } else {
-                (0., 0.)
-            };
-            // A lone cover or last page occupies one normal slot, centred.
-            let aw = if self.layout.paired {
+            let wide = is_wide(w, h);
+            let partner = (self.layout.paired
+                && !wide
+                && !(self.layout.cover && i == 0)
+                && i + 1 < self.dims.len())
+            .then(|| self.size(i + 1))
+            .filter(|&(w, h)| !is_wide(w, h));
+            let (w2, h2) = partner.unwrap_or_default();
+            // A wide page can use both slots and the gutter.
+            // Other lone pages retain the width of a normal portrait slot.
+            let aw = if self.layout.paired && !wide {
                 let available = (width - gutter(self.dpi)).max(2);
-                if row.len() == 1 {
+                if partner.is_none() {
                     available / 2
                 } else {
                     available
@@ -250,7 +271,7 @@ impl View {
                 w: dim(w),
                 h: dim(h),
             });
-            if row.len() == 2 {
+            if partner.is_some() {
                 self.pages.push(Paper {
                     y,
                     w: dim(w2),
@@ -260,12 +281,12 @@ impl View {
             let span = self.row_size(i).0;
             self.max_pan = self.max_pan.max((span - self.area.w + 2 * extra) / 2);
             y += i64::from(height + pad);
-            i = row.end;
+            i += 1 + usize::from(partner.is_some());
         }
         self.max_y = (y - i64::from(self.area.h)).max(0);
     }
-    // Search row bottoms. Two pages in a spread can have different heights
-    // and their individual bottoms are not necessarily sorted.
+    // Only the tops are ordered for mixed page sizes. In a gap, return the
+    // following row just as in single-page mode.
     pub fn page_at(&self, y: i64) -> usize {
         if !self.layout.paired {
             return self
@@ -273,17 +294,13 @@ impl View {
                 .partition_point(|p| p.y + i64::from(p.h) <= y)
                 .min(self.pages.len() - 1);
         }
-        let (mut lo, mut hi) = (0, self.row_count() - 1);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let i = self.first_in_row(mid);
-            if self.pages[i].y + i64::from(self.row_size(i).1) <= y {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        let i = self.pages.partition_point(|p| p.y <= y).saturating_sub(1);
+        let row = self.spread(i);
+        if row.end < self.pages.len() && self.pages[i].y + i64::from(self.row_size(i).1) <= y {
+            row.end
+        } else {
+            row.start
         }
-        self.first_in_row(lo)
     }
     pub fn current(&self) -> usize {
         if let Some(i) = self.focus {
@@ -438,12 +455,19 @@ impl View {
         }
     }
     pub fn turn(&mut self, steps: i32) {
-        let row = self.row_index(self.current());
-        let next = row
-            .saturating_add_signed(steps as isize)
-            .min(self.row_count() - 1);
-        if next != row {
-            self.go(self.first_in_row(next));
+        let mut row = self.spread(self.current());
+        let start = row.start;
+        for _ in 0..steps.unsigned_abs() {
+            row = if steps < 0 && row.start > 0 {
+                self.spread(row.start - 1)
+            } else if steps > 0 && row.end < self.pages.len() {
+                self.spread(row.end)
+            } else {
+                break;
+            };
+        }
+        if row.start != start {
+            self.go(row.start);
         }
     }
     pub fn seek(&mut self, fraction: f64) {

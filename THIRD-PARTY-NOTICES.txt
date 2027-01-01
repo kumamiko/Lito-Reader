@@ -1,4 +1,4 @@
-Lito Reader 0.4.1 | Third-party notices
+Lito Reader 0.4.2 | Third-party notices
 
 The following notices cover the locked build dependencies, including build-time tools, and associated bundled data. Identical notices are grouped. The PDF renderer is Hayro. The bundled substitute typefaces in hayro-font include standard fonts from PDFium (Foxit).
 

@@ -49,6 +49,7 @@ impl Default for Position {
 pub struct ReadingLayout {
     pub paired: bool,
     pub cover: bool,
+    pub wide_alone: bool,
     pub rtl: bool,
 }
 impl Default for ReadingLayout {
@@ -56,6 +57,7 @@ impl Default for ReadingLayout {
         Self {
             paired: false,
             cover: true,
+            wide_alone: true,
             rtl: false,
         }
     }

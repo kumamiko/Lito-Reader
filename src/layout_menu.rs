@@ -9,7 +9,16 @@ use crate::{
     view::{Box2, bx},
 };
 pub fn options(b: &Document) -> &'static [Action] {
-    if b.epub.as_ref().is_some_and(|map| !map.has_cover) {
+    if b.epub.is_none() {
+        &[
+            Pair(false),
+            Pair(true),
+            Cover,
+            WideAlone,
+            Direction(false),
+            Direction(true),
+        ]
+    } else if b.epub.as_ref().is_some_and(|map| !map.has_cover) {
         &[Pair(false), Pair(true), Direction(false), Direction(true)]
     } else {
         &[
@@ -75,6 +84,7 @@ pub fn render(a: &App, buf: &mut [u8], anchor: Box2) -> Layout {
             Pair(false) => (if ep { "单栏" } else { "单页" }, !dual),
             Pair(true) => (if ep { "双栏" } else { "双页" }, dual),
             Cover => ("封面单独显示", b.layout.cover),
+            WideAlone => ("宽页单独显示", b.layout.wide_alone),
             Direction(false) => ("从左向右", !b.layout.rtl),
             Direction(true) => ("从右向左", b.layout.rtl),
             _ => unreachable!(),

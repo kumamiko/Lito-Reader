@@ -1314,6 +1314,7 @@ fn spreads_group_every_page_once_in_both_directions() {
                         paired: true,
                         cover,
                         rtl,
+                        ..Default::default()
                     },
                 );
                 let mut i = 0;
@@ -1356,7 +1357,7 @@ fn spreads_group_every_page_once_in_both_directions() {
     }
 }
 #[test]
-fn mixed_spreads_scale_rotate_and_anchor_on_the_pointed_page() {
+fn forced_pairing_keeps_a_common_scale_and_zoom_anchor() {
     let mut v = View::with_layout(
         vec![(480., 800.), (720., 320.), (500., 700.), (510., 720.)],
         bx(63, 48, 1050, 722),
@@ -1365,6 +1366,7 @@ fn mixed_spreads_scale_rotate_and_anchor_on_the_pointed_page() {
         ReadingLayout {
             paired: true,
             cover: false,
+            wide_alone: false,
             rtl: false,
         },
     );
@@ -1692,6 +1694,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
         layout: ReadingLayout {
             paired: true,
             cover: true,
+            wide_alone: true,
             rtl: true,
         },
         ..Default::default()
@@ -1701,6 +1704,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
         layout: ReadingLayout {
             paired: true,
             cover: false,
+            wide_alone: false,
             rtl: false,
         },
         ..Default::default()
@@ -1876,4 +1880,217 @@ fn startup_password_prompt_and_failure_have_a_visible_exit() {
     let l = crate::ui::render(&a, &mut buf);
     assert!(a.first_frame_ready() && !a.notice.is_empty());
     assert!(l.rect(Action::Book(0)).w > 0);
+}
+
+#[test]
+fn landscape_breaks_restart_spreads_and_follow_the_display_rotation() {
+    let p = (500., 710.);
+    let w = (842., 595.);
+    let sq = (600., 600.);
+    let dims = vec![w, p, p, p, w, w, p, p, sq, p, w, p];
+    let rows = [0..1, 1..3, 3..4, 4..5, 5..6, 6..8, 8..10, 10..11, 11..12];
+    for rtl in [false, true] {
+        let layout = ReadingLayout {
+            paired: true,
+            rtl,
+            ..Default::default()
+        };
+        let mut v = View::with_layout(
+            dims.clone(),
+            bx(31, 53, 1048, 906),
+            1.,
+            Position::default(),
+            layout,
+        );
+        for row in &rows {
+            let first = row.start;
+            assert_eq!(v.current(), first);
+            for i in row.clone() {
+                assert_eq!(&v.spread(i), row);
+                let r = v.rect(i);
+                assert_eq!(v.hit_page(r.x + r.w / 2, r.y + r.h / 2), Some(i));
+                assert_eq!(v.page_at(v.pages[i].y), first);
+                if row.len() == 1 {
+                    assert_eq!(r.w, if dims[i] == w { 1000 } else { 494 });
+                    assert!((r.x + r.right() - 2 * v.area.x - v.area.w).abs() <= 1);
+                } else {
+                    assert_eq!(v.rect(first).x > v.rect(first + 1).x, rtl);
+                }
+            }
+            let bottom = row
+                .clone()
+                .map(|i| v.pages[i].y + i64::from(v.pages[i].h))
+                .max()
+                .unwrap();
+            assert_eq!(v.page_at(bottom - 1), first);
+            if row.end < dims.len() {
+                assert_eq!(v.page_at(bottom), row.end);
+            }
+            assert_eq!(
+                v.tiles().iter().map(|t| t.page).collect::<Vec<_>>(),
+                row.clone().collect::<Vec<_>>()
+            );
+            v.turn(1);
+        }
+        for row in rows.iter().rev() {
+            assert_eq!(v.current(), row.start);
+            v.turn(-1);
+        }
+        v.turn(4);
+        assert_eq!(v.current(), 5);
+        v.turn(-2);
+        assert_eq!(v.current(), 3);
+        v.go(4);
+        v.resize(bx(15, 10, 540, 830), 1.);
+        assert_eq!(v.spread(4), 4..5);
+        v.zoom_at(Zoom::Percent(150.), None);
+        assert_eq!(v.rect(4).w, 1684);
+        v.rotate();
+        assert_eq!(v.current(), 4);
+        assert_eq!(v.spread(4), 4..6);
+        assert_eq!(v.spread(1), 1..2);
+        v.rotate();
+        assert_eq!(v.spread(4), 4..5);
+        v.seek(1.);
+        assert_eq!(v.current(), 11);
+        assert_eq!(v.progress(), 100.);
+    }
+}
+
+#[test]
+fn mixed_portrait_widths_are_compared_at_equal_height() {
+    let p = (400., 900.);
+    let double = (800., 900.);
+    let high_res = (800., 1800.);
+    let mut v = View::with_layout(
+        vec![
+            p,
+            high_res,
+            double,
+            p,
+            (599., 900.),
+            (600., 900.),
+            double,
+            p,
+            p,
+        ],
+        bx(0, 0, 1048, 906),
+        1.,
+        Position::default(),
+        ReadingLayout {
+            paired: true,
+            cover: false,
+            ..Default::default()
+        },
+    );
+    // At 1.5 times the reference width the page gets the entire row.
+    for row in [0..2, 2..3, 3..5, 5..6, 6..7, 7..9] {
+        for i in row.clone() {
+            assert_eq!(v.spread(i), row);
+            if row.len() == 1 {
+                assert_eq!(v.rect(i).w, 1000);
+            }
+        }
+    }
+    v.go(2);
+    v.set_layout(ReadingLayout {
+        wide_alone: false,
+        ..v.layout
+    });
+    assert_eq!(v.page_label(), "3–4");
+    v.set_layout(ReadingLayout {
+        wide_alone: true,
+        ..v.layout
+    });
+    assert_eq!(v.page_label(), "3");
+    v.rotate();
+    v.rotate();
+    v.turn(1);
+    assert_eq!(v.page_label(), "4–5");
+}
+
+#[test]
+fn one_thin_insert_does_not_turn_a_whole_book_into_single_pages() {
+    let p = (800., 900.);
+    let mut dims = vec![p; 10];
+    dims[0] = (210., 900.);
+    let v = View::with_layout(
+        dims,
+        bx(0, 0, 1048, 906),
+        1.,
+        Position::default(),
+        ReadingLayout {
+            paired: true,
+            cover: false,
+            ..Default::default()
+        },
+    );
+    for i in (0..10).step_by(2) {
+        assert_eq!(v.spread(i), i..i + 2);
+    }
+}
+
+#[test]
+fn rotated_and_cropped_pdf_pages_use_effective_bounds_and_remember_the_override() {
+    let t = Temp::new();
+    let path = t.0.join("mixed.pdf");
+    let hist = t.0.join("history.json");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Count 6 >>".into(),
+    ];
+    for attr in ["", "", "/Rotate 90", "/CropBox [0 0 500 300]", "", ""] {
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 720] {attr} /Contents 9 0 R /Resources << >> >>"));
+    }
+    objects.push("<< /Length 0 >>\nstream\n\nendstream".into());
+    let mut a = App::new(hist.clone(), false);
+    loaded(&mut a, path.clone(), make_pdf(&objects));
+    a.act(Action::FitPage);
+    a.act(Action::TogglePair);
+    a.act(Action::Jump(2));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(crate::layout_menu::options(b).contains(&Action::WideAlone));
+    assert_eq!(b.view.dims[2], (720., 500.));
+    assert_eq!(b.view.dims[3], (500., 300.));
+    assert_eq!(b.view.spread(1), 1..2);
+    assert_eq!(b.view.spread(2), 2..3);
+    assert_eq!(b.view.spread(3), 3..4);
+    assert_eq!(b.view.spread(5), 4..6);
+    assert_eq!(b.view.page_label(), "3");
+    a.act(Action::PageLayout);
+    a.act(Action::WideAlone);
+    assert_eq!(a.panel, Panel::None);
+    let v = &a.book.as_ref().unwrap().view;
+    assert_eq!(v.current(), 2);
+    assert_eq!(v.page_label(), "2–3");
+    assert_eq!(v.spread(3), 3..5);
+    a.act(Action::History);
+    let mut a = App::new(hist, false);
+    a.open(path, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(!b.layout.wide_alone);
+    assert_eq!(b.view.current(), 2);
+    assert_eq!(b.view.spread(2), 1..3);
+    a.act(Action::WideAlone);
+    assert_eq!(a.book.as_ref().unwrap().view.spread(2), 2..3);
+    let prior: ReadingLayout =
+        serde_json::from_str(r#"{"paired":true,"cover":false,"rtl":true}"#).unwrap();
+    assert!(prior.wide_alone && prior.rtl && !prior.cover);
+}
+
+#[test]
+fn wide_epub_columns_stay_paired_in_a_short_window() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.resize(1490, 420, 1.);
+    loaded(&mut a, t.0.join("wide.epub"), epub_fixture(true));
+    a.act(Action::Pair(true));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.dims[0].0 > b.view.dims[0].1);
+    assert!(!crate::layout_menu::options(b).contains(&Action::WideAlone));
+    assert_eq!(b.view.spread(0), 0..2);
+    assert_eq!(b.tiles.len(), 2);
 }

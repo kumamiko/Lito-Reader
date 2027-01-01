@@ -338,6 +338,9 @@ impl<'a> PaintUi<'a> {
             Pair(false) => "M5 3 H19 V21 H5 Z M8 8 H16 M8 12 H16",
             Pair(true) => "M2 4 H10 V20 H2 Z M14 4 H22 V20 H14 Z",
             Cover => "M5 4 Q5 2 7 2 H19 V22 H7 Q5 22 5 20 Z M5 18 H19 M10 7 H15",
+            WideAlone => {
+                "M4 5 H20 Q22 5 22 7 V17 Q22 19 20 19 H4 Q2 19 2 17 V7 Q2 5 4 5 Z M6 10 H18 M6 14 H14"
+            }
             Direction(false) => "M3 12 H21 M14 5 L21 12 L14 19",
             Direction(true) => "M21 12 H3 M10 5 L3 12 L10 19",
             Prev => "M6 15 L12 9 L18 15",

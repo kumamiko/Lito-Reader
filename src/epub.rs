@@ -110,6 +110,8 @@ impl Map {
         ReadingLayout {
             paired: self.spec.paired,
             cover: requested.cover && self.has_cover,
+            // Column dimensions follow the window, not the orientation of a PDF page.
+            wide_alone: false,
             rtl: requested.rtl,
         }
     }

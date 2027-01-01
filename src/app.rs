@@ -36,6 +36,7 @@ pub enum Action {
     TogglePair,
     Pair(bool),
     Cover,
+    WideAlone,
     Direction(bool),
     TextMode,
     Sidebar,
@@ -780,7 +781,7 @@ impl App {
                     self.panel(Panel::Layout);
                 }
             }
-            TogglePair | Pair(_) | Cover | Direction(_) if self.book.is_some() => {
+            TogglePair | Pair(_) | Cover | WideAlone | Direction(_) if self.book.is_some() => {
                 let b = self.book.as_mut().unwrap();
                 match action {
                     TogglePair => b.layout.paired = !b.layout.paired,
@@ -789,6 +790,10 @@ impl App {
                         b.layout.cover = !b.layout.cover;
                         b.layout.paired = true;
                     }
+                    WideAlone if b.epub.is_none() => {
+                        b.layout.wide_alone = !b.layout.wide_alone;
+                    }
+                    WideAlone => return,
                     Direction(rtl) => {
                         b.layout.rtl = rtl;
                         b.layout.paired = true;
