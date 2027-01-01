@@ -50,6 +50,22 @@ pub struct Tile {
     pub h: i32,
 }
 impl Tile {
+    // Map both edges using the same rounding rule. Neighbouring tiles meet
+    // exactly even at fractional zoom and with a clipped first or last tile.
+    pub fn projected(self, r: Box2) -> Box2 {
+        let edge = |v: i32, size: i32, full: i32| {
+            ((v as i64 * size as i64 + full as i64 / 2) / full as i64) as i32
+        };
+        let x = edge(self.x, r.w, self.pw);
+        let y = edge(self.y, r.h, self.ph);
+        bx(
+            r.x + x,
+            r.y + y,
+            edge(self.x + self.w, r.w, self.pw) - x,
+            edge(self.y + self.h, r.h, self.ph) - y,
+        )
+    }
+
     pub fn bytes(self) -> usize {
         self.w as usize * self.h as usize * 4
     }
@@ -60,6 +76,18 @@ pub struct Paper {
     pub w: i32,
     pub h: i32,
 }
+#[derive(Clone, Copy)]
+pub enum ZoomAnchor {
+    Position(Position),
+    Point {
+        page: usize,
+        x: i32,
+        y: i32,
+        u: f64,
+        v: f64,
+    },
+}
+
 pub struct View {
     pub dims: Vec<(f64, f64)>,
     pub pages: Vec<Paper>,
@@ -487,33 +515,51 @@ impl View {
             }
         }
     }
+    pub fn zoom_anchor(&self, point: Option<(i32, i32)>) -> ZoomAnchor {
+        let Some((x, y)) = point else {
+            return ZoomAnchor::Position(self.position());
+        };
+        let page = self.nearest_page(x, y);
+        let old = self.rect(page);
+        ZoomAnchor::Point {
+            page,
+            x,
+            y,
+            u: f64::from(x - old.x) / f64::from(old.w),
+            v: f64::from(y - old.y) / f64::from(old.h),
+        }
+    }
+
     pub fn zoom_at(&mut self, zoom: Zoom, point: Option<(i32, i32)>) {
-        let pos = self.position();
-        let (x, y) = point.unwrap_or((self.area.x + self.area.w / 2, self.area.y + self.gap));
-        let i = self.nearest_page(x, y);
-        let old = self.rect(i);
-        let u = f64::from(x - old.x) / f64::from(old.w);
-        let v = f64::from(y - old.y) / f64::from(old.h);
+        self.zoom_from(zoom, self.zoom_anchor(point));
+    }
+
+    pub fn zoom_from(&mut self, zoom: Zoom, anchor: ZoomAnchor) {
+        let current = self.current();
         self.zoom = zoom;
         self.rebuild();
         self.pan = 0;
-        if zoom == Zoom::Page {
-            self.go(pos.page - 1);
-        } else if point.is_none() {
-            self.restore(Position {
+        match anchor {
+            _ if zoom == Zoom::Page => self.go(current),
+            ZoomAnchor::Position(pos) => self.restore(Position {
                 at_end: false,
                 ..pos
-            });
-        } else {
-            let r = self.rect(i);
-            self.scroll(
-                self.pages[i].y + (v * r.h as f64).round() as i64 - i64::from(y - self.area.y),
-                r.x + (u * r.w as f64).round() as i32 - x,
-            );
-            if self.layout.paired && self.rect(i).intersect(self.area).h > 0 {
-                self.focus = Some(i);
+            }),
+            ZoomAnchor::Point { page, x, y, u, v } => {
+                let r = self.rect(page);
+                self.scroll(
+                    self.pages[page].y + (v * r.h as f64).round() as i64
+                        - i64::from(y - self.area.y),
+                    r.x + (u * r.w as f64).round() as i32 - x,
+                );
+                if self.layout.paired && self.rect(page).intersect(self.area).h > 0 {
+                    self.focus = Some(page);
+                }
             }
         }
+    }
+    pub fn horizontal_limit(&self) -> i32 {
+        ((self.row_size(self.current()).0 - self.area.w + (48. * self.dpi) as i32) / 2).max(0)
     }
     pub fn rotate(&mut self) {
         let page = self.current();
@@ -528,10 +574,28 @@ impl View {
                 .partition_point(|p| p.y < self.y + i64::from(self.area.h))
     }
     pub fn tiles(&self) -> Vec<Tile> {
+        self.tiles_in(self.area)
+    }
+    // Restrict read-ahead to the strip just beyond the leading edge.
+    pub fn ahead(&self, dx: i32, dy: i64) -> Vec<Tile> {
+        let a = self.area;
+        let reach = (320. * self.dpi) as i32;
+        let strip = if dy.abs() >= i64::from(dx).abs() {
+            let h = reach.min(a.h / 2);
+            bx(a.x, if dy < 0 { a.y - h } else { a.bottom() }, a.w, h)
+        } else {
+            let w = reach.min(a.w / 2);
+            bx(if dx < 0 { a.x - w } else { a.right() }, a.y, w, a.h)
+        };
+        self.tiles_in(strip)
+    }
+    fn tiles_in(&self, area: Box2) -> Vec<Tile> {
         let mut out = vec![];
-        for i in self.visible() {
+        let y = self.y + i64::from(area.y - self.area.y);
+        let end = self.pages.partition_point(|p| p.y < y + i64::from(area.h));
+        for i in self.page_at(y)..end {
             let r = self.rect(i);
-            let vis = r.intersect(self.area);
+            let vis = r.intersect(area);
             if vis.w == 0 || vis.h == 0 {
                 continue;
             }

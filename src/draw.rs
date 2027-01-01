@@ -6,8 +6,8 @@ use crate::{
 };
 use hayro::kurbo::{BezPath, PathEl};
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern,
-    PixmapMut, PixmapRef, SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke,
+    Transform,
 };
 #[derive(Copy, Clone)]
 pub struct Palette {
@@ -152,35 +152,44 @@ impl<'a> PaintUi<'a> {
     // Sample the cached page directly into the visible rectangle while the
     // worker rasterizes the new zoom. Both buffers are opaque BGRA.
     pub fn preview(&mut self, page: Box2, viewport: Box2, image: &hayro::vello_cpu::Pixmap) {
-        let clip = page.intersect(viewport);
-        let Some(rect) =
-            tiny_skia::Rect::from_xywh(clip.x as f32, clip.y as f32, clip.w as f32, clip.h as f32)
-        else {
-            return;
-        };
-        let Some(src) = PixmapRef::from_bytes(
-            image.data_as_u8_slice(),
-            image.width().into(),
-            image.height().into(),
-        ) else {
-            return;
-        };
-        let transform = Transform::from_scale(
-            page.w as f32 / src.width() as f32,
-            page.h as f32 / src.height() as f32,
-        )
-        .post_translate(page.x as f32, page.y as f32);
-        let paint = Paint {
-            shader: Pattern::new(src, SpreadMode::Pad, FilterQuality::Bilinear, 1., transform),
-            blend_mode: BlendMode::Source,
-            anti_alias: false,
-            ..Paint::default()
-        };
-        self.pix
-            .fill_rect(rect, &paint, Transform::identity(), None);
+        let viewport = viewport.intersect(bx(0, 0, self.a.w, self.a.h));
+        crate::preview::blit(
+            self.pix.data_mut(),
+            self.a.w as usize,
+            page,
+            viewport,
+            image,
+        );
     }
     pub fn rect(&mut self, r: Box2, c: u32) {
-        self.wash(r, c, 255)
+        let r = r.intersect(bx(0, 0, self.a.w, self.a.h));
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        let stride = self.a.w as usize;
+        let pixels = self.pix.pixels_mut();
+        let ink = color(c, 255).premultiply().to_color_u8();
+        let offset = r.y as usize * stride;
+        let rows = &mut pixels[offset..offset + r.h as usize * stride];
+        if r.w as usize == stride {
+            rows.fill(ink);
+        } else {
+            for row in rows.chunks_exact_mut(stride) {
+                row[r.x as usize..r.right() as usize].fill(ink);
+            }
+        }
+    }
+    // The page itself is opaque. Only blend the narrow rim outside the paper.
+    pub fn shadow(&mut self, r: Box2, area: Box2, width: i32, alpha: u8) {
+        let outer = r.grow(width);
+        for edge in [
+            bx(outer.x, outer.y, outer.w, width),
+            bx(outer.x, r.bottom(), outer.w, width),
+            bx(outer.x, r.y, width, r.h),
+            bx(r.right(), r.y, width, r.h),
+        ] {
+            self.wash(edge.intersect(area), 0x152324, alpha)
+        }
     }
     pub fn wash(&mut self, r: Box2, c: u32, alpha: u8) {
         if let Some(rect) =

@@ -8,7 +8,10 @@ mod find;
 mod font_dialog;
 mod history;
 mod layout_menu;
+#[cfg(any(windows, test))]
+mod motion;
 mod pdf;
+mod preview;
 mod publication;
 mod selection;
 #[cfg(any(windows, test))]

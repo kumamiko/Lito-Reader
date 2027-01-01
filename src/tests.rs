@@ -2094,3 +2094,177 @@ fn wide_epub_columns_stay_paired_in_a_short_window() {
     assert_eq!(b.view.spread(0), 0..2);
     assert_eq!(b.tiles.len(), 2);
 }
+
+fn single_pdf(d: &Temp, w: i32, h: i32, dpi: f64) -> App {
+    let file = d.0.join("portrait.pdf");
+    fs::write(&file, sample(15)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.resize(w, h, dpi);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    a
+}
+
+#[test]
+fn wheel_motion_accumulates_clamps_and_immediately_reverses() {
+    use crate::motion::Motion;
+    let t = Temp::new();
+    let mut a = single_pdf(&t, 920, 640, 1.);
+    let start = Instant::now();
+    let v = |a: &App| a.book.as_ref().unwrap().view.y;
+    let scroll = |a: &App, old, lines, time| {
+        Motion::scroll(
+            &a.book.as_ref().unwrap().view,
+            old,
+            a.wheel_pixels(lines),
+            false,
+            time,
+        )
+    };
+    assert!(scroll(&a, None, -3., start).is_none());
+    let initial = scroll(&a, None, 3., start).unwrap();
+    assert!(initial.step(&mut a, start));
+    let first = v(&a);
+    assert!((1..126).contains(&first));
+    let again = start + Duration::from_millis(30);
+    initial.step(&mut a, again);
+    assert!(v(&a) > first && v(&a) < 126);
+    let repeated = scroll(&a, Some(initial), 3., again).unwrap();
+    assert!(!repeated.step(&mut a, again + Duration::from_secs(1)));
+    assert_eq!(v(&a), 252);
+    let forward = scroll(&a, None, 3., again).unwrap();
+    forward.step(&mut a, again);
+    let before = v(&a);
+    let reverse = scroll(&a, Some(forward), -3., again).unwrap();
+    reverse.step(&mut a, again);
+    assert!(v(&a) < before);
+    reverse.finish(&mut a);
+    assert_eq!(v(&a), before - 126);
+    scroll(&a, None, 30000., start).unwrap().finish(&mut a);
+    assert_eq!(v(&a), a.book.as_ref().unwrap().view.max_y);
+    assert!(scroll(&a, None, 3., start).is_none());
+}
+
+#[test]
+fn animated_zoom_uses_one_paper_anchor_and_restores_exact_progress() {
+    use crate::motion::Motion;
+    let t = Temp::new();
+    let mut a = single_pdf(&t, 1120, 768, 1.25);
+    a.act(Action::Jump(4));
+    a.pan_to(a.book.as_ref().unwrap().view.y + 180, 0);
+    let start = Instant::now();
+    let (x, y) = (628, 378);
+    let v = &a.book.as_ref().unwrap().view;
+    let r = v.rect(4);
+    let u = (x - r.x) as f64 / r.w as f64;
+    let s = (y - r.y) as f64 / r.h as f64;
+    let pct = (v.percent() * 1.12 * 10.).round() / 10.;
+    let zoom = Motion::zoom(v, None, 1.12, Some((x, y)), start).unwrap();
+    let mut last = v.percent();
+    for ms in [0, 16, 35, 56, 85, 110] {
+        assert_eq!(
+            zoom.step(&mut a, start + Duration::from_millis(ms)),
+            ms < 110
+        );
+        let v = &a.book.as_ref().unwrap().view;
+        let r = v.rect(4);
+        assert_eq!(v.current(), 4);
+        assert!(((x - r.x) as f64 - u * r.w as f64).abs() <= 0.51);
+        assert!(((y - r.y) as f64 - s * r.h as f64).abs() <= 0.51);
+        let Zoom::Percent(now) = v.zoom else { panic!() };
+        assert!(now > last && now <= pct);
+        last = now;
+    }
+    wait(&mut a);
+    let v = &a.book.as_ref().unwrap().view;
+    assert_eq!(v.zoom, Zoom::Percent(pct));
+    let end = v.position();
+    a.save();
+    drop(a);
+    let a = single_pdf(&t, 1120, 768, 1.25);
+    let restored = a.book.as_ref().unwrap().view.position();
+    assert_eq!(restored.page, end.page);
+    assert_eq!(restored.zoom, end.zoom);
+    assert!((restored.in_page - end.in_page).abs() < 0.001);
+}
+
+#[test]
+fn tiled_zoom_preview_has_no_white_seams_before_the_worker_returns() {
+    use crate::motion::Motion;
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.resize(2880, 1600, 1.);
+    let file = t.0.join("solid.pdf");
+    let data = "0.1 0.4 0.3 rg 0 0 540 740 re f";
+    fs::write(&file,make_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 540 740] /Resources << >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{data}\nendstream",data.len()),
+    ])).unwrap();
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.tiles.len() >= 4 && b.cache.iter().all(|(k, _)| k.w < k.pw));
+    assert!(b.used > CACHE); // The visible tiles alone exceed the normal budget.
+    let now = Instant::now();
+    let zoom = Motion::zoom(&b.view, None, 1.12, Some((1439, 754)), now).unwrap();
+    let mut buf = vec![0; 2880 * 1600 * 4];
+    for ms in [0, 64, 110] {
+        zoom.step(&mut a, now + Duration::from_millis(ms));
+        assert!(!a.first_frame_ready());
+        crate::ui::render(&a, &mut buf);
+        for row in buf.chunks_exact(2880 * 4).skip(80).take(1460) {
+            assert!(
+                row[40 * 4..2840 * 4]
+                    .chunks_exact(4)
+                    .all(|c| c[1] > 70 && c[1] < 130 && c[2] < 50)
+            );
+        }
+    }
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.used <= CACHE.max(b.tiles.iter().map(|k| k.bytes()).sum()));
+    assert!(
+        b.tiles
+            .iter()
+            .all(|t| b.cache.iter().any(|(k, pic)| k == t && pic.is_some()))
+    );
+}
+
+#[test]
+fn horizontal_zoom_pan_and_read_ahead_respect_cache_and_stop_at_rest() {
+    use crate::motion::Motion;
+    let t = Temp::new();
+    let mut a = single_pdf(&t, 1000, 738, 1.);
+    let now = Instant::now();
+    assert!(Motion::scroll(&a.book.as_ref().unwrap().view, None, 126, true, now).is_none());
+    a.change(|v| v.zoom_at(Zoom::Percent(250.), None));
+    wait(&mut a);
+    let v = &a.book.as_ref().unwrap().view;
+    let y = v.y;
+    let pan = Motion::scroll(v, None, 126, true, now).unwrap();
+    pan.finish(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.pan, 126);
+    assert!(!a.pan_to(y, 126));
+    a.act(Action::FitWidth);
+    a.act(Action::Jump(0));
+    a.pan_to(500, 0);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().tiles.len(), 1);
+    let start = Instant::now();
+    loop {
+        let redraw = a.poll();
+        let b = a.book.as_ref().unwrap();
+        assert!(b.used <= CACHE);
+        if b.cache.iter().any(|(k, p)| k.page == 1 && p.is_some()) {
+            assert!(!redraw);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    a.pan_to(800, 0);
+    assert!(a.first_frame_ready());
+    assert!(a.book.as_ref().unwrap().tiles.iter().any(|k| k.page == 1));
+}

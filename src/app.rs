@@ -96,6 +96,7 @@ pub struct Book {
     pub toc: Vec<Chapter>,
     selected_chapter: Option<usize>,
     pub tiles: Vec<Tile>,
+    ahead: Vec<Tile>,
     pub cache: VecDeque<(Tile, Option<Pixmap>)>,
     pub used: usize,
     pub hit: Option<Hit>,
@@ -130,15 +131,48 @@ impl Book {
             }
         }
     }
+    // Prefer discarding off-screen tiles and areas that have already sharpened.
+    fn preview_pixels(&self, old: Tile) -> i64 {
+        if old.rot != self.view.rot || !self.view.visible().contains(&old.page) {
+            return 0;
+        }
+        let r = self.view.rect(old.page);
+        let clip = old.projected(r).intersect(self.view.area);
+        let mut needed = 0;
+        for &tile in &self.tiles {
+            if tile.page == old.page && !self.cache.iter().any(|(key, _)| *key == tile) {
+                let part = clip.intersect(tile.projected(r));
+                needed += i64::from(part.w) * i64::from(part.h);
+            }
+        }
+        needed
+    }
     fn trim(&mut self) {
-        let mut index = self.cache.len();
-        while self.used > CACHE && index > 0 {
-            index -= 1;
-            if !self.tiles.contains(&self.cache[index].0) {
-                let (key, bmp) = self.cache.remove(index).unwrap();
-                if bmp.is_some() {
-                    self.used -= key.bytes()
+        // Large windows can already require more than CACHE just for the
+        // current viewport. Reuse that budget as the old tiles are replaced.
+        let limit = CACHE.max(self.tiles.iter().map(|t| t.bytes()).sum());
+        while self.used > limit {
+            let mut victim = None;
+            let mut fewest = i64::MAX;
+            for (i, (key, _)) in self.cache.iter().enumerate().rev() {
+                if self.tiles.contains(key) {
+                    continue;
                 }
+                let needed = self.preview_pixels(*key);
+                if needed < fewest {
+                    fewest = needed;
+                    victim = Some(i);
+                    if needed == 0 {
+                        break;
+                    }
+                }
+            }
+            let Some(i) = victim else {
+                break;
+            };
+            let (key, bmp) = self.cache.remove(i).unwrap();
+            if bmp.is_some() {
+                self.used -= key.bytes();
             }
         }
         while self.cache.len() > 256 && self.cache.back().is_some_and(|x| x.1.is_none()) {
@@ -146,9 +180,9 @@ impl Book {
         }
     }
     pub fn refresh(&mut self) {
-        self.refresh_for(false);
+        self.refresh_for(false, None);
     }
-    fn refresh_for(&mut self, resizing: bool) {
+    fn refresh_for(&mut self, defer: bool, movement: Option<(i32, i64)>) {
         if let Some(index) = self.selected_chapter
             && self
                 .toc
@@ -165,12 +199,26 @@ impl Book {
         }
         self.sync_text();
         let tiles = self.view.tiles();
-        if tiles == self.tiles {
+        let mut ahead = vec![];
+        if let Some((dx, dy)) = movement {
+            let mut budget = CACHE.saturating_sub(tiles.iter().map(|t| t.bytes()).sum());
+            for t in self.view.ahead(dx, dy) {
+                if t.bytes() <= budget && !tiles.contains(&t) {
+                    ahead.push(t);
+                    budget -= t.bytes();
+                    if ahead.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        if tiles == self.tiles && ahead == self.ahead {
             return;
         }
         self.tiles = tiles;
+        self.ahead = ahead;
         let mut want = Vec::new();
-        for &t in &self.tiles {
+        for &t in self.tiles.iter().chain(&self.ahead) {
             if let Some(i) = self.cache.iter().position(|a| a.0 == t) {
                 let item = self.cache.remove(i).unwrap();
                 self.cache.push_front(item)
@@ -178,25 +226,23 @@ impl Book {
                 want.push(t)
             }
         }
-        self.trim();
-        let _ = self.worker.tx.send(Task::Draw {
-            tiles: want,
-            resizing,
-        });
-    }
-    fn image(&mut self, t: Tile, pic: Option<Pixmap>) {
-        if self.cache.iter().any(|v| v.0 == t) {
-            return;
+        // Do not evict a visible preview before the replacement has arrived.
+        if want.is_empty() {
+            self.trim();
         }
-        // A result from an obsolete zoom is expensive and never current.
-        if !self.tiles.contains(&t) {
-            return;
+        let _ = self.worker.tx.send(Task::Draw { tiles: want, defer });
+    }
+    fn image(&mut self, t: Tile, pic: Option<Pixmap>) -> bool {
+        let visible = self.tiles.contains(&t);
+        if (!visible && !self.ahead.contains(&t)) || self.cache.iter().any(|v| v.0 == t) {
+            return false;
         }
         if pic.is_some() {
             self.used += t.bytes()
         }
         self.cache.push_front((t, pic));
-        self.trim()
+        self.trim();
+        visible
     }
     pub fn record(&self) -> Entry {
         Entry {
@@ -520,7 +566,7 @@ impl App {
             } else {
                 b.view.set_layout(b.layout);
             }
-            b.refresh_for(resizing)
+            b.refresh_for(resizing, None)
         }
     }
     pub fn panel(&mut self, p: Panel) {
@@ -581,10 +627,12 @@ impl App {
             Err(_) => self.notice = "无法启动阅读线程。".into(),
         }
     }
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
+        let mut repaint = false;
         if let Some(p) = self.opening.as_ref()
             && let Ok(e) = p.worker.rx.try_recv()
         {
+            repaint = true;
             let p = self.opening.take().unwrap();
             match e {
                 Event::Failed(e) => self.notice = e,
@@ -628,6 +676,7 @@ impl App {
                         toc: info.toc,
                         selected_chapter: None,
                         tiles: vec![],
+                        ahead: vec![],
                         cache: VecDeque::new(),
                         used: 0,
                         hit: None,
@@ -645,6 +694,11 @@ impl App {
         }
         if let Some(b) = self.book.as_mut() {
             while let Ok(event) = b.worker.rx.try_recv() {
+                if let Event::Image(key, pix) = event {
+                    repaint |= b.image(key, pix);
+                    continue;
+                }
+                repaint = true;
                 match event {
                     Event::Opened(info) => {
                         let Some(mut map) = info.epub else { continue };
@@ -664,13 +718,13 @@ impl App {
                         b.epub = Some(map);
                         b.requested = None;
                         b.tiles.clear();
+                        b.ahead.clear();
                         b.cache.clear();
                         b.used = 0;
                         b.selection = b.selection.take().map(|_| Selection::default());
                         b.refresh();
                         self.dirty = true;
                     }
-                    Event::Image(key, pix) => b.image(key, pix),
                     Event::Text(index, page) => {
                         if let Some(s) = &mut b.selection {
                             s.receive(index, page);
@@ -721,6 +775,7 @@ impl App {
                 }
             }
         }
+        repaint
     }
     pub fn search(&mut self, text: String, back: bool) {
         let Some(b) = self.book.as_mut() else { return };
@@ -743,11 +798,30 @@ impl App {
         b.finding = true;
         let _ = b.worker.tx.send(Task::Find(Some(q)));
     }
+    pub fn pan_to(&mut self, y: i64, x: i32) -> bool {
+        let Some(b) = &mut self.book else {
+            return false;
+        };
+        let (px, py) = (b.view.pan, b.view.y);
+        b.view.scroll(y, x);
+        let (dx, dy) = (b.view.pan - px, b.view.y - py);
+        if (dx, dy) == (0, 0) {
+            return false;
+        }
+        let nearby =
+            b.epub.is_none() && dy.abs() <= i64::from(b.view.area.h) && dx.abs() <= b.view.area.w;
+        b.refresh_for(false, nearby.then_some((dx, dy)));
+        self.dirty = true;
+        true
+    }
     pub fn change(&mut self, f: impl FnOnce(&mut View)) {
+        self.change_for(false, f);
+    }
+    pub fn change_for(&mut self, defer: bool, f: impl FnOnce(&mut View)) {
         if let Some(b) = &mut self.book {
             let before = b.view.position();
             f(&mut b.view);
-            b.refresh();
+            b.refresh_for(defer, None);
             if before != b.view.position() {
                 self.dirty = true;
             }
@@ -764,7 +838,7 @@ impl App {
             self.set_font(font);
             return;
         }
-        self.change(|v| {
+        self.change_for(center.is_some(), |v| {
             let p = (v.percent() * factor).clamp(10., 800.);
             v.zoom_at(Zoom::Percent((p * 10.).round() / 10.), center)
         })
@@ -930,8 +1004,11 @@ impl App {
             _ => (),
         }
     }
+    pub fn wheel_pixels(&self, lines: f64) -> i32 {
+        (lines * 42. * self.scale).round() as i32
+    }
     pub fn wheel(&mut self, x: i32, y: i32, lines: f64, horizontal: bool, zoom: bool) {
-        let delta = (lines * 42. * self.scale).round() as i32;
+        let delta = self.wheel_pixels(lines);
         if self.book.is_none() {
             self.home_y = (self.home_y + delta).clamp(0, self.scroll_max());
         } else if x >= 0 && x < self.side() {
@@ -952,14 +1029,13 @@ impl App {
                 1.12f64.powf(-lines / 3.),
                 self.area().contains(x, y).then_some((x, y)),
             )
-        } else {
-            self.change(|v| {
-                if horizontal {
-                    v.scroll(v.y, v.pan + delta)
-                } else {
-                    v.scroll(v.y + delta as i64, v.pan)
-                }
-            })
+        } else if let Some(b) = &self.book {
+            let v = &b.view;
+            if horizontal {
+                self.pan_to(v.y, v.pan + delta);
+            } else {
+                self.pan_to(v.y + i64::from(delta), v.pan);
+            }
         }
     }
 }

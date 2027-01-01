@@ -5,6 +5,7 @@ use crate::{
     app::{Action, App, COPIED, Panel, TITLE},
     draw::{Align, Layout, colors},
     history::{self, Config},
+    motion::Motion,
     shortcuts, tooltip, ui,
     view::{Box2, bx},
 };
@@ -17,6 +18,7 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     slice,
+    time::Instant,
 };
 use windows_sys::{
     Win32::{
@@ -49,6 +51,12 @@ const SAVE: usize = 1;
 const FLASH: usize = 2;
 const SELECT_SCROLL: usize = 3;
 const STARTUP: usize = 4;
+const MOTION: usize = 5;
+unsafe fn animations_enabled() -> bool {
+    let mut enabled: BOOL = 1;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0);
+    enabled != 0
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -258,6 +266,8 @@ struct Host {
     edit: HWND,
     edit_mode: Panel,
     drag: Option<Drag>,
+    transition: Option<Motion>,
+    animate: bool,
     copy_sequence: u32,
     pressed: Action,
     tracking: bool,
@@ -304,6 +314,7 @@ impl Host {
         }
     }
     unsafe fn resize(&mut self) {
+        self.stop_motion();
         self.dismiss_tip();
         let mut r = zeroed();
         GetClientRect(self.hwnd, &mut r);
@@ -375,6 +386,60 @@ impl Host {
             (&bg as *const u32).cast(),
             4,
         );
+    }
+    unsafe fn stop_motion(&mut self) {
+        if self.transition.take().is_some() {
+            KillTimer(self.hwnd, MOTION);
+        }
+    }
+    unsafe fn transition_to(&mut self, next: Option<Motion>, now: Instant) {
+        let Some(motion) = next else {
+            self.stop_motion();
+            return;
+        };
+        // Do not restart an active timer on every notch. Otherwise a long
+        // stream of input can postpone all intermediate frames.
+        if self.transition.is_none() && SetTimer(self.hwnd, MOTION, 10, None) == 0 {
+            motion.finish(&mut self.a);
+            return;
+        }
+        self.transition = Some(motion);
+        motion.step(&mut self.a, now);
+    }
+    unsafe fn wheel(&mut self, x: i32, y: i32, lines: f64, horizontal: bool, zoom: bool) {
+        // High-resolution deltas already describe continuous movement.
+        // Text selection and the EPUB page/size controls require direct input.
+        if self.animate
+            && self.drag.is_none()
+            && self.a.opening.is_none()
+            && lines.abs() >= 3.
+            && (x < 0 || x >= self.a.side())
+            && let Some(b) = &self.a.book
+            && b.epub.is_none()
+        {
+            let now = Instant::now();
+            let next = if zoom {
+                Motion::zoom(
+                    &b.view,
+                    self.transition,
+                    1.12f64.powf(-lines / 3.),
+                    b.view.area.contains(x, y).then_some((x, y)),
+                    now,
+                )
+            } else {
+                Motion::scroll(
+                    &b.view,
+                    self.transition,
+                    self.a.wheel_pixels(lines),
+                    horizontal,
+                    now,
+                )
+            };
+            self.transition_to(next, now);
+        } else {
+            self.stop_motion();
+            self.a.wheel(x, y, lines, horizontal, zoom);
+        }
     }
     unsafe fn redraw(&mut self) {
         self.need_redraw = true;
@@ -503,6 +568,7 @@ impl Host {
         EndPaint(self.hwnd, &ps);
     }
     unsafe fn start(&mut self, path: PathBuf, pass: String) {
+        self.stop_motion();
         let handle = self.hwnd as usize;
         self.a.open(path, pass, move || {
             PostMessageW(handle as HWND, READY, 0, 0);
@@ -673,6 +739,22 @@ impl Host {
     }
     unsafe fn execute(&mut self, act: Action) {
         use Action::*;
+        if matches!(act, Plus | Minus)
+            && self.animate
+            && self.drag.is_none()
+            && self.a.opening.is_none()
+            && let Some(b) = &self.a.book
+            && b.epub.is_none()
+        {
+            self.a.notice.clear();
+            let now = Instant::now();
+            let factor = if act == Plus { 1.15 } else { 1. / 1.15 };
+            let next = Motion::zoom(&b.view, self.transition, factor, Option::None, now);
+            self.transition_to(next, now);
+            self.refresh(true);
+            return;
+        }
+        self.stop_motion();
         if act == Full && self.a.panel == Panel::Layout {
             self.a.panel(Panel::None);
         }
@@ -731,6 +813,12 @@ impl Host {
         self.dismiss_tip();
         use Action::*;
         let key = msg.wParam as u16;
+        if !matches!(
+            key,
+            VK_CONTROL | VK_SHIFT | VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT
+        ) {
+            self.stop_motion();
+        }
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
         if self.a.panel == Panel::Layout && msg.message == WM_KEYDOWN {
@@ -976,9 +1064,13 @@ impl Host {
                 }
                 return;
             }
-            Drag::Pan(sx, sy, px, py) => self
-                .a
-                .change(|v| v.scroll(py + i64::from(sy - y), px + sx - x)),
+            Drag::Pan(sx, sy, px, py) => {
+                if self.a.pan_to(py + i64::from(sy - y), px + sx - x) {
+                    SetTimer(self.hwnd, SAVE, 2600, None);
+                    self.redraw();
+                }
+                return;
+            }
             Drag::Thumb(offset) => {
                 let rail = self.layout.rect(Action::Track);
                 let thumb = self.layout.rect(Action::Thumb);
@@ -1017,9 +1109,24 @@ impl Host {
     }
     unsafe fn press(&mut self, x: i32, y: i32) {
         let action = self.layout.at(x, y);
+        if !matches!(action, Action::Plus | Action::Minus) {
+            self.stop_motion();
+        }
         self.pressed = action;
-        if action == Action::Canvas {
+        if action == Action::Canvas
+            && let Some(b) = &self.a.book
+            && b.view.layout.paired
+        {
+            let previous = b.view.current();
             self.a.change(|v| v.focus_at(x, y));
+            if self
+                .a
+                .book
+                .as_ref()
+                .is_some_and(|b| b.view.current() != previous)
+            {
+                self.refresh(true);
+            }
         }
         if self.a.panel == Panel::Search && matches!(action, Action::Canvas | Action::Select(_)) {
             SetFocus(self.hwnd);
@@ -1137,7 +1244,20 @@ impl Host {
         ) {
             self.dismiss_tip();
         }
+        if matches!(
+            msg,
+            WM_KILLFOCUS | WM_ENTERSIZEMOVE | WM_CLOSE | WM_CANCELMODE | WM_QUERYENDSESSION
+        ) {
+            self.stop_motion();
+        }
         match msg {
+            WM_SETTINGCHANGE => {
+                self.animate = animations_enabled();
+                if !self.animate {
+                    self.stop_motion();
+                }
+                return None;
+            }
             WM_ACTIVATE if (w & 0xffff) == 0 && self.a.panel == Panel::Layout => {
                 self.execute(Action::Cancel);
                 return None;
@@ -1186,8 +1306,26 @@ impl Host {
             }
             READY => {
                 let was_opening = self.a.opening.is_some();
-                self.a.poll();
-                self.refresh(was_opening || self.a.dirty)
+                let was_finding = self.a.book.as_ref().is_some_and(|b| b.finding);
+                if self.a.poll() {
+                    if was_opening
+                        || (was_finding && !self.a.book.as_ref().is_some_and(|b| b.finding))
+                    {
+                        self.stop_motion();
+                    }
+                    self.refresh(was_opening || self.a.dirty)
+                }
+            }
+            WM_TIMER if w == MOTION => {
+                if let Some(motion) = self.transition {
+                    if !motion.step(&mut self.a, Instant::now()) {
+                        self.stop_motion();
+                        if self.a.dirty {
+                            SetTimer(hwnd, SAVE, 2600, None);
+                        }
+                    }
+                    self.redraw();
+                }
             }
             WM_TIMER if w == SAVE => {
                 KillTimer(hwnd, SAVE);
@@ -1229,6 +1367,9 @@ impl Host {
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse(l);
+                if matches!(self.drag, Some(Drag::Pan(..))) {
+                    self.drag(x, y);
+                }
                 if matches!(self.drag, Some(Drag::Text)) {
                     KillTimer(hwnd, SELECT_SCROLL);
                     if let Some(b) = &mut self.a.book {
@@ -1287,17 +1428,21 @@ impl Host {
                     ScreenToClient(hwnd, &mut pt);
                     let tilt = msg == WM_MOUSEHWHEEL;
                     let notches = ((w >> 16) as i16 as f64) / 120.;
-                    self.a.wheel(
+                    self.wheel(
                         pt.x,
                         pt.y,
                         notches * if tilt { 3. } else { -3. },
                         tilt || w & 4 != 0,
                         w & 8 != 0,
                     );
-                    if matches!(self.drag, Some(Drag::Text))
-                        && let Some(b) = &mut self.a.book
-                    {
-                        b.select_at(pt.x, pt.y, false);
+                    if let Some(b) = &mut self.a.book {
+                        match self.drag {
+                            Some(Drag::Text) => b.select_at(pt.x, pt.y, false),
+                            Some(Drag::Pan(..)) => {
+                                self.drag = Some(Drag::Pan(pt.x, pt.y, b.view.pan, b.view.y));
+                            }
+                            _ => (),
+                        }
                     }
                     if self.a.hover != Action::Canvas {
                         self.a.hover = Action::None;
@@ -1445,6 +1590,8 @@ pub fn run() {
             edit: null_mut(),
             edit_mode: Panel::None,
             drag: None,
+            transition: None,
+            animate: animations_enabled(),
             copy_sequence: 0,
             pressed: Action::None,
             tracking: false,

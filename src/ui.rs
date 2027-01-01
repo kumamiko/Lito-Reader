@@ -10,14 +10,45 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
     let c = p.palette;
     let d = |n| app.d(n);
     let opening = app.opening.is_some() || app.panel == Panel::Password;
-    p.rect(
-        bx(0, 0, app.w, app.h),
-        if app.book.is_some() || opening {
-            c.paper
-        } else {
-            c.bg
-        },
-    );
+    let frame = bx(0, 0, app.w, app.h);
+    let covered = app
+        .book
+        .as_ref()
+        .filter(|_| !matches!(app.panel, Panel::Clear | Panel::Help))
+        .map(|b| {
+            b.view
+                .rect(b.view.current())
+                .intersect(b.view.area)
+                .intersect(frame)
+        })
+        .unwrap_or_default();
+    if covered.w > 0 && covered.h > 0 {
+        // Page pixels are opaque. Clear only the area around the current paper.
+        p.rect(bx(0, 0, app.w, covered.y), c.paper);
+        p.rect(
+            bx(0, covered.bottom(), app.w, app.h - covered.bottom()),
+            c.paper,
+        );
+        p.rect(bx(0, covered.y, covered.x, covered.h), c.paper);
+        p.rect(
+            bx(
+                covered.right(),
+                covered.y,
+                app.w - covered.right(),
+                covered.h,
+            ),
+            c.paper,
+        );
+    } else {
+        p.rect(
+            frame,
+            if app.book.is_some() || opening {
+                c.paper
+            } else {
+                c.bg
+            },
+        );
+    }
     if matches!(app.panel, Panel::Clear | Panel::Help) {
         modal(&mut p);
         return p.layout;
@@ -565,6 +596,51 @@ fn rail(p: &mut PaintUi, r: Box2, value: i64, max: i64, act: Action) {
         p.zone(bx(r.x, y, r.w, h), Thumb)
     }
 }
+fn preview(p: &mut PaintUi, b: &Document, i: usize, r: Box2, area: Box2) {
+    let candidates = b.cache.iter().filter_map(|(t, img)| {
+        if t.page != i
+            || t.rot != b.view.rot
+            || (b.requested.is_none() && (t.pw, t.ph) == (r.w, r.h))
+        {
+            return Option::None;
+        }
+        Some(((t.pw, t.ph), t.projected(r), img.as_ref()?))
+    });
+    // A partly rendered intermediate scale must not displace a more complete one.
+    let mut levels = Vec::<((i32, i32), i64)>::new();
+    for (level, dest, _) in candidates.clone() {
+        let clip = dest.intersect(area);
+        let coverage = i64::from(clip.w) * i64::from(clip.h);
+        if coverage == 0 {
+            continue;
+        }
+        if let Some((_, total)) = levels.iter_mut().find(|(size, _)| *size == level) {
+            *total += coverage;
+        } else {
+            levels.push((level, coverage));
+        }
+    }
+    let best = levels.into_iter().rev().max_by_key(|&(_, n)| n);
+    let visible = r.intersect(area);
+    if best.is_none_or(|(_, n)| n < i64::from(visible.w) * i64::from(visible.h)) {
+        p.rect(
+            visible,
+            if b.epub.is_some() && p.a.dark {
+                0x202427
+            } else {
+                0xffffff
+            },
+        );
+    }
+    let Some((best, _)) = best else {
+        return;
+    };
+    for (level, dest, img) in candidates {
+        if level == best {
+            p.preview(dest, area, img);
+        }
+    }
+}
 fn pages(p: &mut PaintUi, b: &Document) {
     let v = &b.view;
     let a = v.area;
@@ -572,28 +648,15 @@ fn pages(p: &mut PaintUi, b: &Document) {
     let c = p.palette;
     for i in v.visible() {
         let r = v.rect(i);
-        p.wash(r.grow(2).intersect(a), 0x152324, 8);
-        p.wash(r.grow(1).intersect(a), 0x152324, 19);
-        p.rect(
-            r.intersect(a),
-            if b.epub.is_some() && p.a.dark {
-                0x202427
-            } else {
-                0xffffff
-            },
-        );
+        p.shadow(r, a, 2, 8);
+        p.shadow(r, a, 1, 19);
         let missing = b.requested.is_some()
             || b.tiles
                 .iter()
                 .filter(|k| k.page == i)
-                .any(|k| !b.cache.iter().any(|v| v.0 == *k));
+                .any(|k| !b.cache.iter().any(|(key, img)| key == k && img.is_some()));
         if missing {
-            // Preview a previous zoom level until the replacement is ready.
-            if let Some((_, Some(img))) = b.cache.iter().find(|(t, pic)| {
-                t.page == i && t.rot == v.rot && t.pw == t.w && t.ph == t.h && pic.is_some()
-            }) {
-                p.preview(r, a, img);
-            }
+            preview(p, b, i, r, a);
         }
     }
     for k in &b.tiles {

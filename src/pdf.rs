@@ -60,7 +60,7 @@ pub enum Event {
 }
 pub enum Task {
     Reflow(crate::epub::Spec),
-    Draw { tiles: Vec<Tile>, resizing: bool },
+    Draw { tiles: Vec<Tile>, defer: bool },
     Text(Vec<usize>),
     Find(Option<Lookup>),
 }
@@ -451,7 +451,7 @@ fn work(
     }
     let settings = settings();
     let mut targets: VecDeque<Tile> = VecDeque::new();
-    let mut resizing = false;
+    let mut deferred = false;
     let mut text_pages: VecDeque<usize> = VecDeque::new();
     let mut search: Option<Lookup> = None;
 
@@ -464,14 +464,14 @@ fn work(
         let mut text_cache = InterpreterCache::new();
         let mut count = 0;
         loop {
-            // During a live resize, reuse the last raster on screen and keep
+            // During zoom or a live resize, reuse the last raster on screen and keep
             // only the latest set of requested tiles. Idle readers block on recv.
-            let task = if resizing {
+            let task = if deferred {
                 match requests.recv_timeout(std::time::Duration::from_millis(35)) {
                     Ok(t) => Some(t),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break 'document,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        resizing = false;
+                        deferred = false;
                         None
                     }
                 }
@@ -486,18 +486,15 @@ fn work(
             for task in task.into_iter().chain(requests.try_iter()) {
                 match task {
                     Task::Reflow(_) => (),
-                    Task::Draw {
-                        tiles,
-                        resizing: defer,
-                    } => {
-                        resizing = defer && !tiles.is_empty();
+                    Task::Draw { tiles, defer } => {
+                        deferred = defer && !tiles.is_empty();
                         targets = tiles.into();
                     }
                     Task::Text(list) => text_pages = list.into(),
                     Task::Find(q) => search = q,
                 }
             }
-            if resizing {
+            if deferred {
                 continue;
             }
             let idx = if let Some(t) = targets.pop_front() {
