@@ -339,6 +339,16 @@ pub struct Pending {
     pub worker: Worker,
     pub retry: bool,
 }
+// Vertical positions relative to the scrollable part of the history page.
+// Painting, keyboard stepping and the scrollbar share the same rounded sizes.
+pub struct HistoryMetrics {
+    pub card_top: i32,
+    pub card_height: i32,
+    pub heading_top: i32,
+    pub list_top: i32,
+    pub row_height: i32,
+    pub stride: i32,
+}
 pub struct App {
     pub epub_font: ReaderFont,
     pub filter: Filter,
@@ -468,15 +478,44 @@ impl App {
             })
             .collect()
     }
+    pub fn toolbar_height(&self) -> i32 {
+        self.d(36)
+    }
+    pub fn home_header(&self) -> i32 {
+        self.d(48)
+    }
+    pub fn history_metrics(&self) -> HistoryMetrics {
+        let card_top = self.d(16);
+        let card_height = self.d(108);
+        let heading_top = card_top + card_height + self.d(10);
+        let row_height = self.d(52);
+        HistoryMetrics {
+            card_top,
+            card_height,
+            heading_top,
+            list_top: heading_top + self.d(36),
+            row_height,
+            stride: row_height + self.d(4),
+        }
+    }
+    fn reading_area(&self) -> Box2 {
+        // The first layout is requested before we leave the history screen.
+        let top = if self.controls_hidden {
+            0
+        } else {
+            self.toolbar_height()
+        };
+        bx(0, top, self.w, (self.h - top - self.status()).max(1))
+    }
     pub fn bar(&self) -> i32 {
         if self.controls_hidden {
             0
         } else if self.book.is_some() {
-            self.d(50)
+            self.toolbar_height()
         } else if self.show_filters() {
-            self.d(116)
+            self.home_header() + self.d(40)
         } else {
-            self.d(66)
+            self.home_header()
         }
     }
     pub fn status(&self) -> i32 {
@@ -498,7 +537,7 @@ impl App {
     pub fn area(&self) -> Box2 {
         let top = self.bar()
             + if self.panel.edit() && self.panel != Panel::Filter && !self.inline_editor() {
-                self.d(48)
+                self.toolbar_height()
             } else {
                 0
             };
@@ -515,10 +554,16 @@ impl App {
         } else {
             self.lib.data.recent.len()
         };
-        let hero = if list > 0 { self.d(164) } else { 0 };
-        (self.area().y + hero + self.d(96) + list.saturating_sub(1) as i32 * self.d(75) - self.h
-            + self.status())
-        .max(0)
+        if list == 0 {
+            return 0;
+        }
+        let metrics = self.history_metrics();
+        let tail = if list == 1 {
+            self.d(36)
+        } else {
+            (list - 1) as i32 * metrics.stride
+        };
+        (metrics.list_top + tail + self.d(12) - self.area().h).max(0)
     }
     pub fn toc_max(&self) -> i32 {
         self.book.as_ref().map_or(0, |b| {
@@ -603,9 +648,8 @@ impl App {
         }
         self.panel(Panel::None);
         let retry = !password.is_empty();
-        let top = if self.controls_hidden { 0 } else { self.d(50) };
         let spec = Spec::new(
-            bx(0, top, self.w, (self.h - top - self.status()).max(1)),
+            self.reading_area(),
             self.scale,
             &self.epub_font,
             self.dark,
@@ -660,8 +704,7 @@ impl App {
                     };
                     // Use the final reading rectangle before clamping a saved
                     // anchor near the end of the last page.
-                    let top = if self.controls_hidden { 0 } else { self.d(50) };
-                    let area = bx(0, top, self.w, (self.h - top - self.status()).max(1));
+                    let area = self.reading_area();
                     let layout = saved.map(|e| e.layout).unwrap_or_default();
                     let effective = info.epub.as_ref().map_or(layout, |m| m.effective(layout));
                     let view = View::with_layout(info.dims, area, self.scale, pos, effective);
@@ -868,7 +911,7 @@ impl App {
                     WideAlone if b.epub.is_none() => {
                         b.layout.wide_alone = !b.layout.wide_alone;
                     }
-                    Original(enabled) if b.epub.is_some() => b.layout.original = enabled,
+                    Original(enabled) if b.epub.is_some() => b.layout.original = Some(enabled),
                     WideAlone | Original(_) => return,
                     Direction(rtl) => {
                         b.layout.rtl = rtl;

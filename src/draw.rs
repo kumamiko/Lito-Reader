@@ -381,10 +381,20 @@ impl<'a> PaintUi<'a> {
     }
     pub fn button(&mut self, r: Box2, act: Action, on: bool) {
         let c = self.palette;
+        let compact = r.h <= self.d(30);
         if on || self.a.hover == act {
-            self.rounded(r.grow(-self.d(1)), 7, if on { c.soft } else { c.hover })
+            self.rounded(
+                r.grow(-self.d(1)),
+                if compact { 6 } else { 7 },
+                if on { c.soft } else { c.hover },
+            )
         }
-        self.icon(r, act, if on { c.accent } else { c.fg }, 20);
+        self.icon(
+            r,
+            act,
+            if on { c.accent } else { c.fg },
+            if compact { 16 } else { 20 },
+        );
         self.zone(r, act)
     }
     pub fn solid(&mut self, r: Box2, act: Action, s: &str) {
@@ -397,19 +407,32 @@ impl<'a> PaintUi<'a> {
             (false, true) => 0x1b4d9c,
             _ => PRIMARY,
         };
-        self.rounded(r, 9, col);
+        let compact = r.h <= self.d(30);
+        self.rounded(r, if compact { 6 } else { 9 }, col);
         let mut t = r;
         if open {
             self.icon(
-                bx(r.x + self.d(12), r.y, self.d(22), r.h),
+                bx(
+                    r.x + self.d(if compact { 8 } else { 12 }),
+                    r.y,
+                    self.d(22),
+                    r.h,
+                ),
                 act,
                 0xffffff,
-                20,
+                if compact { 16 } else { 20 },
             );
             t.x += self.d(24);
             t.w -= self.d(22);
         }
-        self.text(t, s, 14, true, 0xffffff, Align::Center);
+        self.text(
+            t,
+            s,
+            if compact { 13 } else { 14 },
+            true,
+            0xffffff,
+            Align::Center,
+        );
         self.zone(r, act)
     }
 }

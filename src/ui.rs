@@ -106,7 +106,7 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
             } else if b.epub.is_some() {
                 format!(
                     "{}{}   ·   {}   {} pt",
-                    if b.layout.original {
+                    if b.layout.original_epub() {
                         "原书排版"
                     } else {
                         "EPUB"
@@ -118,7 +118,7 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                     } else {
                         ""
                     },
-                    if b.layout.original {
+                    if b.layout.original_epub() {
                         "基准字号"
                     } else {
                         &app.epub_font.family
@@ -253,48 +253,51 @@ fn home(p: &mut PaintUi) {
     } else {
         let width = d(834).min(w - d(64));
         let x = (w - width) / 2;
-        let y = top + d(26) - a.home_y;
-        let r = bx(x, y, width, d(144));
+        let metrics = a.history_metrics();
+        let viewport = bx(0, top, w, h);
+        let origin = top - a.home_y;
+        let y = origin + metrics.card_top;
+        let r = bx(x, y, width, metrics.card_height);
         let first = recent[0];
         let e = &a.lib.data.recent[first];
         let prog = e.progress.clamp(0., 100.);
         if r.bottom() > top {
             p.rounded(
                 r,
-                16,
+                12,
                 if a.hover == Book(first) {
                     c.soft
                 } else {
                     c.hero
                 },
             );
-            p.zone(r.intersect(bx(0, top, w, h)), Book(first));
+            p.zone(r.intersect(viewport), Book(first));
             let narrow = width < d(590);
-            let art = if narrow { d(74) } else { d(105) };
-            p.landscape(bx(x + d(16), r.y + (r.h - art) / 2, art, art));
-            let sx = x + art + d(32);
-            let tw = width - art - if narrow { d(80) } else { d(200) };
+            let art = if narrow { d(62) } else { d(82) };
+            p.landscape(bx(x + d(12), r.y + (r.h - art) / 2, art, art));
+            let sx = x + art + d(24);
+            let tw = width - art - if narrow { d(66) } else { d(178) };
             p.text(
-                bx(sx, y + d(17), tw, d(24)),
+                bx(sx, y + d(9), tw, d(20)),
                 if a.filtering() {
                     "最近阅读"
                 } else {
                     "上次阅读"
                 },
-                13,
+                12,
                 true,
                 c.accent,
                 Left,
             );
             p.text(
-                bx(sx, y + d(43), tw, d(32)),
+                bx(sx, y + d(29), tw, d(26)),
                 history::name(&e.path),
-                if narrow { 17 } else { 20 },
+                if narrow { 16 } else { 18 },
                 true,
                 c.fg,
                 Left,
             );
-            let track = bx(sx, y + d(86), tw.min(d(420)), d(5));
+            let track = bx(sx, y + d(62), tw.min(d(420)), d(4));
             p.rounded(track, 3, if a.dark { 0x405579 } else { 0xc9d9f5 });
             p.rounded(
                 bx(
@@ -307,7 +310,7 @@ fn home(p: &mut PaintUi) {
                 c.accent,
             );
             p.text(
-                bx(sx, y + d(98), tw, d(26)),
+                bx(sx, y + d(73), tw, d(22)),
                 format!(
                     "第 {} / {} 页     ·     {}     ·     {}",
                     e.position.page,
@@ -321,19 +324,19 @@ fn home(p: &mut PaintUi) {
                 Left,
             );
             if !narrow {
-                let b = bx(r.right() - d(144), y + d(53), d(114), d(38));
-                p.rounded(b, 9, crate::draw::PRIMARY);
+                let b = bx(r.right() - d(130), y + (r.h - d(32)) / 2, d(104), d(32));
+                p.rounded(b, 7, crate::draw::PRIMARY);
                 p.text(
-                    bx(b.x + d(8), b.y, d(66), b.h),
+                    bx(b.x + d(6), b.y, d(64), b.h),
                     "继续阅读",
                     13,
                     true,
                     0xffffff,
                     Center,
                 );
-                p.icon(bx(b.right() - d(34), b.y, d(23), b.h), Submit, 0xffffff, 18);
+                p.icon(bx(b.right() - d(32), b.y, d(22), b.h), Submit, 0xffffff, 16);
             }
-            let close = bx(r.right() - d(33), r.y + d(4), d(29), d(28));
+            let close = bx(r.right() - d(30), r.y + d(3), d(26), d(26));
             p.icon(
                 close,
                 Cancel,
@@ -344,18 +347,18 @@ fn home(p: &mut PaintUi) {
                 },
                 17,
             );
-            p.zone(close, Remove(first));
+            p.zone(close.intersect(viewport), Remove(first));
         }
-        let header = y + d(160);
+        let header = origin + metrics.heading_top;
         p.text(
-            bx(x + d(1), header, width - d(120), d(40)),
+            bx(x + d(1), header, width - d(120), d(32)),
             format!("阅读历史   {}", recent.len()),
-            16,
+            15,
             true,
             c.fg,
             Left,
         );
-        let clear = bx(x + width - d(90), header, d(88), d(40));
+        let clear = bx(x + width - d(90), header, d(88), d(32));
         p.text(
             clear,
             if a.filtering() {
@@ -368,11 +371,14 @@ fn home(p: &mut PaintUi) {
             if a.hover == Clear { c.warn } else { c.sub },
             Right,
         );
-        p.zone(clear, if a.filtering() { ResetFilter } else { Clear });
+        p.zone(
+            clear.intersect(viewport),
+            if a.filtering() { ResetFilter } else { Clear },
+        );
         if recent.len() == 1 {
-            p.rect(bx(x, header + d(43), width, 1), c.line);
+            p.rect(bx(x, header + d(34), width, 1), c.line);
             p.text(
-                bx(x, header + d(54), width, d(32)),
+                bx(x, header + d(39), width, d(28)),
                 "最近打开的文档显示在上方。",
                 13,
                 false,
@@ -382,18 +388,18 @@ fn home(p: &mut PaintUi) {
         }
         for (rank, &i) in recent.iter().enumerate().skip(1) {
             let e = &a.lib.data.recent[i];
-            let yy = header + d(48) + (rank as i32 - 1) * d(75);
-            if yy < top - d(74) {
+            let yy = origin + metrics.list_top + (rank as i32 - 1) * metrics.stride;
+            if yy + metrics.row_height <= top {
                 continue;
             }
             if yy >= top + h {
                 break;
             }
-            let r = bx(x, yy, width, d(71));
+            let r = bx(x, yy, width, metrics.row_height);
             let hot = a.hover == Book(i) || a.hover == Remove(i);
-            p.rounded(r, 10, if hot { c.hover } else { c.surface });
-            p.zone(r, Book(i));
-            let ir = bx(x + d(15), yy + d(15), d(34), d(41));
+            p.rounded(r, 8, if hot { c.hover } else { c.surface });
+            p.zone(r.intersect(viewport), Book(i));
+            let ir = bx(x + d(13), yy + (r.h - d(32)) / 2, d(26), d(32));
             p.vector("M14 3 H62 L87 27 V95 H14 Z", ir, 100., c.soft, 0.);
             p.vector(
                 "M62 3 V27 H87 M32 49 H68 M32 63 H59",
@@ -404,18 +410,18 @@ fn home(p: &mut PaintUi) {
             );
             let time = width > d(670);
             let px = x + width - if time { d(285) } else { d(174) };
-            let tx = x + d(62);
+            let tx = x + d(50);
             let tw = px - tx - d(18);
             p.text(
-                bx(tx, yy + d(9), tw, d(27)),
+                bx(tx, yy + d(4), tw, d(23)),
                 history::name(&e.path),
-                15,
+                14,
                 true,
                 c.fg,
                 Left,
             );
             p.text(
-                bx(tx, yy + d(36), tw, d(25)),
+                bx(tx, yy + d(27), tw, d(20)),
                 e.path.parent().map(history::display).unwrap_or_default(),
                 12,
                 false,
@@ -423,7 +429,7 @@ fn home(p: &mut PaintUi) {
                 Left,
             );
             p.text(
-                bx(px, yy + d(12), d(126), d(24)),
+                bx(px, yy + d(6), d(81), d(22)),
                 format!("{} / {}", e.position.page, e.pages),
                 12,
                 false,
@@ -431,18 +437,18 @@ fn home(p: &mut PaintUi) {
                 Left,
             );
             p.text(
-                bx(px + d(68), yy + d(12), d(58), d(24)),
+                bx(px + d(83), yy + d(6), d(43), d(22)),
                 percent(e.progress),
                 12,
                 true,
                 c.accent,
                 Right,
             );
-            p.rounded(bx(px, yy + d(44), d(126), d(4)), 2, c.line);
+            p.rounded(bx(px, yy + d(34), d(126), d(4)), 2, c.line);
             p.rounded(
                 bx(
                     px,
-                    yy + d(44),
+                    yy + d(34),
                     (d(126) as f64 * e.progress.clamp(0., 100.) / 100.) as i32,
                     d(4),
                 ),
@@ -459,14 +465,14 @@ fn home(p: &mut PaintUi) {
                     Right,
                 )
             }
-            let rm = bx(r.right() - d(39), yy + d(19), d(32), d(32));
+            let rm = bx(r.right() - d(37), yy + (r.h - d(28)) / 2, d(28), d(28));
             p.icon(
                 rm,
                 Cancel,
                 if a.hover == Remove(i) { c.warn } else { c.sub },
                 16,
             );
-            p.zone(rm, Remove(i));
+            p.zone(rm.intersect(viewport), Remove(i));
         }
         if a.scroll_max() > 0 {
             rail(
@@ -478,21 +484,19 @@ fn home(p: &mut PaintUi) {
             )
         }
     }
-    let hh = d(66);
+    let hh = a.home_header();
     p.layout.clear_band(bx(0, 0, w, top));
     p.rect(bx(0, 0, w, hh), c.surface);
     p.rect(bx(0, hh - 1, w, 1), c.line);
-    p.logo(bx(d(22), (hh - d(32)) / 2, d(32), d(32)));
-    p.text(bx(d(65), 0, w - d(295), hh), TITLE, 18, true, c.fg, Left);
-    p.button(bx(w - d(98), hh / 2 - d(18), d(36), d(36)), Theme, false);
-    p.button(bx(w - d(58), hh / 2 - d(18), d(36), d(36)), Help, false);
+    p.logo(bx(d(16), (hh - d(26)) / 2, d(26), d(26)));
+    p.text(bx(d(51), 0, w - d(260), hh), TITLE, 16, true, c.fg, Left);
+    let button = d(28);
+    let by = (hh - button) / 2;
+    p.button(bx(w - d(76), by, button, button), Theme, false);
+    p.button(bx(w - d(44), by, button, button), Help, false);
     if a.show_filters() {
         filters(p);
-        p.solid(
-            bx(w - d(230), hh / 2 - d(18), d(114), d(36)),
-            Open,
-            "打开文件",
-        )
+        p.solid(bx(w - d(188), by, d(100), button), Open, "打开文件")
     }
 }
 fn query_rect(a: &App) -> Box2 {
@@ -500,13 +504,13 @@ fn query_rect(a: &App) -> Box2 {
     let width = d(834).min(a.w - d(64));
     let right = (a.w + width) / 2;
     let field = (width - d(218)).min(d(332));
-    bx(right - field, d(76), field, d(34))
+    bx(right - field, a.home_header() + d(6), field, d(30))
 }
 fn filters(p: &mut PaintUi) {
     let a = p.a;
     let d = |n| a.d(n);
     let c = p.palette;
-    p.rect(bx(0, d(66), a.w, a.bar() - d(66)), c.bg);
+    p.rect(bx(0, a.home_header(), a.w, a.bar() - a.home_header()), c.bg);
     let x = (a.w - d(834).min(a.w - d(64))) / 2;
     let field = query_rect(a);
     let group = bx(x, field.y, d(200), field.h);
@@ -801,19 +805,19 @@ fn reader(p: &mut PaintUi, b: &Document) {
     let compact = w < d(720);
     let small = w < d(620);
     let field = d(if compact {
-        92
+        84
     } else if v.layout.paired {
-        124
+        110
     } else {
-        112
+        94
     });
     let epub = b.epub.is_some();
     let zoom = d(if epub {
-        if compact { 76 } else { 102 }
+        if compact { 68 } else { 82 }
     } else {
-        60
+        54
     });
-    let pad = d(if compact { 5 } else { 12 });
+    let pad = d(if compact { 4 } else { 9 });
     let buttons = if small {
         13
     } else if compact {
@@ -821,17 +825,12 @@ fn reader(p: &mut PaintUi, b: &Document) {
     } else {
         16
     };
-    let step = d(if small {
-        29
-    } else if compact {
-        32
-    } else {
-        36
-    })
-    .min((w - field - zoom - 2 * pad - d(24)) / buttons);
+    let margin = d(8);
+    let step =
+        d(if small { 26 } else { 28 }).min((w - field - zoom - 2 * pad - 2 * margin) / buttons);
     let sy = (h - step) / 2;
-    let mut left = d(10);
-    let mut right = w - d(10);
+    let mut left = margin;
+    let mut right = w - margin;
     for act in [History, Open, Sidebar, PageLayout] {
         p.button(
             bx(left, sy, step, step),
@@ -861,8 +860,8 @@ fn reader(p: &mut PaintUi, b: &Document) {
     x += step;
     let page = bx(x, sy, field, step);
     p.rounded(
-        page.grow(-d(2)),
-        7,
+        page.grow(-d(1)),
+        6,
         if a.hover == Go { c.hover } else { c.bg },
     );
     p.zone(page, Go);
@@ -878,7 +877,7 @@ fn reader(p: &mut PaintUi, b: &Document) {
         } else {
             format!("{}  /  {}", v.current() + 1, v.pages.len())
         },
-        if compact && v.layout.paired { 12 } else { 13 },
+        12,
         true,
         c.fg,
         Center,
@@ -886,7 +885,7 @@ fn reader(p: &mut PaintUi, b: &Document) {
     x += field;
     p.button(bx(x, sy, step, step), Next, false);
     x += step + pad;
-    p.rect(bx(x, h / 2 - d(9), 1, d(18)), c.line);
+    p.rect(bx(x, h / 2 - d(7), 1, d(14)), c.line);
     x += pad;
     p.button(bx(x, sy, step, step), Minus, false);
     x += step;
@@ -894,13 +893,13 @@ fn reader(p: &mut PaintUi, b: &Document) {
     if epub {
         p.rounded(
             z.grow(-d(1)),
-            7,
+            6,
             if a.hover == Font { c.soft } else { c.bg },
         );
         p.text(
             z,
             format!("Aa   {} pt", a.epub_font.points),
-            13,
+            12,
             true,
             c.accent,
             Center,
@@ -912,7 +911,7 @@ fn reader(p: &mut PaintUi, b: &Document) {
     p.text(
         z,
         format!("{:.0}%", v.percent()),
-        13,
+        12,
         true,
         if a.hover == Actual { c.accent } else { c.fg },
         Center,
@@ -928,29 +927,37 @@ fn reader(p: &mut PaintUi, b: &Document) {
 fn query_input(a: &App) -> Box2 {
     let d = |n| a.d(n);
     let r = query_rect(a);
-    bx(r.x + d(36), r.y + d(5), r.w - d(69), d(24))
+    bx(r.x + d(36), r.y + (r.h - d(22)) / 2, r.w - d(69), d(22))
 }
 fn editor_top(a: &App) -> i32 {
     if a.inline_editor() { 0 } else { a.bar() }
 }
-pub fn edit_box(a: &App) -> Box2 {
+fn editor_field(a: &App) -> Box2 {
     let d = |n| a.d(n);
+    let tw = if a.panel == Panel::Page {
+        d(98)
+    } else {
+        d(312).min(a.w - d(216))
+    };
+    let width = d(68) + tw + d(102);
+    let height = d(28);
+    bx(
+        (a.w - width) / 2 + d(68),
+        editor_top(a) + (a.toolbar_height() - height) / 2,
+        tw,
+        height,
+    )
+}
+pub fn edit_box(a: &App) -> Box2 {
     if a.panel == Panel::Filter {
         return query_input(a);
     }
-    let w = a.w;
-    let search = a.panel == Panel::Search;
-    let tw = if a.panel == Panel::Page {
-        d(104)
-    } else {
-        d(312).min(w - d(245))
-    };
-    let x = (w - tw - d(if search { 210 } else { 202 })) / 2;
+    let field = editor_field(a);
     bx(
-        x + d(80) + d(7),
-        editor_top(a) + d(7) + d(5),
-        tw - d(14),
-        d(23),
+        field.x + a.d(7),
+        field.y + (field.h - a.d(22)) / 2,
+        field.w - 2 * a.d(7),
+        a.d(22),
     )
 }
 fn edit(p: &mut PaintUi) {
@@ -958,42 +965,33 @@ fn edit(p: &mut PaintUi) {
     let d = |n| a.d(n);
     let c = p.palette;
     let y = editor_top(a);
-    let w = a.w;
-    p.rect(
-        bx(0, y, w, if a.inline_editor() { d(50) } else { d(48) }),
-        c.surface,
-    );
-    p.rect(bx(0, y + d(48) - 1, w, 1), c.line);
-    let search = a.panel == Panel::Search;
-    let tw = if a.panel == Panel::Page {
-        d(104)
-    } else {
-        d(312).min(w - d(245))
-    };
-    let x = (w - tw - d(if search { 210 } else { 202 })) / 2;
+    let h = a.toolbar_height();
+    p.rect(bx(0, y, a.w, h), c.surface);
+    p.rect(bx(0, y + h - 1, a.w, 1), c.line);
+    let field = editor_field(a);
     p.text(
-        bx(x, y, d(76), d(48)),
+        bx(field.x - d(68), y, d(64), h),
         match a.panel {
             Panel::Password => "文档密码",
             Panel::Search => "查找文字",
             _ => "跳转页码",
         },
-        14,
+        13,
         true,
         c.fg,
         Left,
     );
-    let field = bx(x + d(80), y + d(7), tw, d(33));
-    p.rounded(field, 7, c.accent);
-    p.rounded(field.grow(-1), 6, 0xffffff);
+    p.rounded(field, 6, c.accent);
+    p.rounded(field.grow(-1), 5, 0xffffff);
     p.layout.edit = edit_box(a);
     let x = field.right() + d(6);
-    if search {
-        p.button(bx(x, y + d(7), d(33), d(33)), Backward, false);
-        p.button(bx(x + d(36), y + d(7), d(33), d(33)), Submit, false);
+    let side = field.h;
+    if a.panel == Panel::Search {
+        p.button(bx(x, field.y, side, side), Backward, false);
+        p.button(bx(x + d(32), field.y, side, side), Submit, false);
     } else {
         p.solid(
-            bx(x, y + d(7), d(68), d(33)),
+            bx(x, field.y, d(60), side),
             Submit,
             if a.panel == Panel::Page {
                 "跳转"
@@ -1002,7 +1000,7 @@ fn edit(p: &mut PaintUi) {
             },
         )
     }
-    p.button(bx(x + d(74), y + d(7), d(33), d(33)), Cancel, false)
+    p.button(bx(x + d(66), field.y, side, side), Cancel, false)
 }
 const SHORTCUTS: &[(&str, &str)] = &[
     ("打开文件 / 返回历史", "Ctrl + O / Ctrl + H"),

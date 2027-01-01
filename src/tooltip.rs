@@ -32,7 +32,7 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         ClearQuery => ("清除搜索内容", ""),
         Remove(_) => ("移除这条记录，保留原文件", ""),
         Clear | Confirm => ("清空阅读记录，保留原文件", ""),
-        Font if a.book.as_ref().is_some_and(|b| b.layout.original) => {
+        Font if a.book.as_ref().is_some_and(|b| b.layout.original_epub()) => {
             ("选择备用字体和基准字号", "F")
         }
         Font => ("选择阅读字体、字形和字号", "F"),

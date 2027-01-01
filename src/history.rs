@@ -50,7 +50,10 @@ pub struct ReadingLayout {
     pub paired: bool,
     pub cover: bool,
     pub wide_alone: bool,
-    pub original: bool,
+    // None follows the EPUB default. Keep an explicit simple-mode preference
+    // even when every other layout option is still at its default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<bool>,
     pub rtl: bool,
 }
 impl Default for ReadingLayout {
@@ -59,12 +62,15 @@ impl Default for ReadingLayout {
             paired: false,
             cover: true,
             wide_alone: true,
-            original: false,
+            original: None,
             rtl: false,
         }
     }
 }
 impl ReadingLayout {
+    pub fn original_epub(self) -> bool {
+        self.original.unwrap_or(true)
+    }
     fn is_default(&self) -> bool {
         *self == Self::default()
     }

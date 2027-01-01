@@ -580,7 +580,7 @@ impl Host {
             return;
         }
         let r = ui::edit_box(&self.a);
-        let height = self.a.d(16);
+        let height = self.a.d(14);
         let ft = *self
             .fonts
             .entry((height, false))
@@ -950,9 +950,9 @@ impl Host {
                         1
                     };
                     let amt = if matches!(key, VK_UP | VK_DOWN) {
-                        self.a.d(75)
+                        self.a.history_metrics().stride
                     } else {
-                        (self.a.h - self.a.d(156)).max(50)
+                        (self.a.area().h - self.a.d(12)).max(self.a.history_metrics().stride)
                     };
                     self.a.home_y = (self.a.home_y + p * amt).clamp(0, self.a.scroll_max());
                     self.redraw();

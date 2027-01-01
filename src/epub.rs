@@ -92,7 +92,7 @@ impl Spec {
             font: font.clone(),
             w: if paired { column } else { width },
             paired,
-            original: layout.original,
+            original: layout.original_epub(),
             h: (area.h - 2 * (14. * scale).round() as i32).max(50),
             dpi: (96. * scale).round() as i32,
             dark,
@@ -121,7 +121,7 @@ impl Map {
             cover: requested.cover && self.has_cover,
             // Column dimensions follow the window, not the orientation of a PDF page.
             wide_alone: false,
-            original: self.spec.original,
+            original: Some(self.spec.original),
             rtl: requested.rtl,
         }
     }

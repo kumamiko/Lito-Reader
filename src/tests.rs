@@ -1367,7 +1367,7 @@ fn forced_pairing_keeps_a_common_scale_and_zoom_anchor() {
             paired: true,
             cover: false,
             wide_alone: false,
-            original: false,
+            original: None,
             rtl: false,
         },
     );
@@ -1696,7 +1696,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
             paired: true,
             cover: true,
             wide_alone: true,
-            original: false,
+            original: None,
             rtl: true,
         },
         ..Default::default()
@@ -1707,7 +1707,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
             paired: true,
             cover: false,
             wide_alone: false,
-            original: false,
+            original: None,
             rtl: false,
         },
         ..Default::default()
@@ -2489,18 +2489,28 @@ fn publisher_preference_is_local_and_anchor_survives_reflow_and_reopen() {
     a.act(Action::History);
     let mut a = App::new(hist, false);
     loaded(&mut a, t.0.join("other.epub"), epub_fixture(false));
-    assert!(!a.book.as_ref().unwrap().layout.original);
+    assert!(
+        a.book
+            .as_ref()
+            .unwrap()
+            .epub
+            .as_ref()
+            .unwrap()
+            .spec
+            .original
+    );
     a.open(path, String::new(), || {});
     wait(&mut a);
     let b = a.book.as_ref().unwrap();
-    assert!(b.layout.original && b.epub.as_ref().unwrap().spec.original);
+    assert!(b.layout.original_epub() && b.epub.as_ref().unwrap().spec.original);
     assert_eq!(b.record().epub_offset, anchor);
     assert_eq!(b.view.current(), b.toc[1].page);
     loaded(&mut a, t.0.join("book.pdf"), sample(2));
     a.act(Action::Original(true));
     let b = a.book.as_ref().unwrap();
     assert!(
-        !b.layout.original && !crate::layout_menu::options(b).contains(&Action::Original(true))
+        b.layout.original.is_none()
+            && !crate::layout_menu::options(b).contains(&Action::Original(true))
     );
 }
 
@@ -2528,4 +2538,154 @@ fn epub_layout_menu_all_seven_rows_fit_at_minimum_size() {
     a.act(Action::Original(true));
     wait(&mut a);
     assert!(a.book.as_ref().unwrap().epub.as_ref().unwrap().has_cover);
+}
+
+#[test]
+fn epub_prefers_publisher_unless_simple_was_saved_for_that_book() {
+    let t = Temp::new();
+    let hist = t.0.join("history.json");
+    let first = t.0.join("first.epub");
+    let old = t.0.join("legacy.epub");
+    let simple = t.0.join("simple.epub");
+    for name in [&first, &old, &simple] {
+        fs::write(name, styled_fixture()).unwrap();
+    }
+    // Both omitted layouts and pre-0.5 layouts lack a choice of stylesheet.
+    fs::write(
+        &hist,
+        serde_json::to_vec(&serde_json::json!({"recent":[
+            {"path":old,"layout":{"paired":true}},
+            {"path":simple,"layout":{"original":false}}
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a = App::new(hist.clone(), false);
+    a.open(first.clone(), String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.epub.as_ref().unwrap().spec.original);
+    assert_eq!(b.layout, ReadingLayout::default());
+    assert_eq!(b.toc[1].page, 1);
+    a.act(Action::Select(1));
+    let anchor = a.book.as_ref().unwrap().record().epub_offset;
+    a.act(Action::Original(false));
+    wait(&mut a);
+    a.act(Action::History);
+    let stored = History::read(&hist).unwrap();
+    assert_eq!(stored.find(&first).unwrap().layout.original, Some(false));
+    let mut a = App::new(hist, false);
+    for (path, mode) in [(&old, true), (&simple, false), (&first, false)] {
+        a.open(path.clone(), String::new(), || {});
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.epub.as_ref().unwrap().spec.original, mode);
+        assert_eq!(b.layout.original_epub(), mode);
+        assert_eq!(b.view.area, a.area());
+    }
+    assert_eq!(a.book.as_ref().unwrap().record().epub_offset, anchor);
+    a.act(Action::Original(true));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.epub.as_ref().unwrap().spec.original);
+    assert_eq!(b.record().epub_offset, anchor);
+}
+
+#[test]
+fn compact_toolbars_keep_hit_targets_and_edit_fields_in_bounds() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    for (name, bytes) in [("test.pdf", sample(5)), ("test.epub", styled_fixture())] {
+        loaded(&mut a, t.0.join(name), bytes);
+        for (width, dpi) in [
+            (524, 1.),
+            (524, 1.25),
+            (619, 1.5),
+            (620, 1.75),
+            (719, 2.),
+            (720, 1.25),
+            (960, 2.5),
+        ] {
+            a.resize(
+                (width as f64 * dpi).round() as i32,
+                (360. * dpi) as i32,
+                dpi,
+            );
+            let mut buf = vec![0; (a.w * a.h * 4) as usize];
+            assert_eq!(a.bar(), a.d(36));
+            let layout = crate::ui::render(&a, &mut buf);
+            let mut buttons: Vec<_> = layout.zones.iter().filter(|(r, _)| r.y < a.bar()).collect();
+            buttons.sort_by_key(|(r, _)| r.x);
+            let mut end = 0;
+            for &(r, act) in buttons {
+                assert!(
+                    r.x >= end && r.right() <= a.w && r.y >= 0 && r.bottom() <= a.bar(),
+                    "{act:?} {r:?}"
+                );
+                assert!(r.h >= a.d(25) && r.h <= a.d(28));
+                assert_eq!(layout.at(r.x + r.w / 2, r.y + r.h / 2), act);
+                end = r.right();
+            }
+            for action in [Action::Find, Action::Go] {
+                a.act(action);
+                let l = crate::ui::render(&a, &mut buf);
+                let top = if a.is_epub() { 0 } else { a.bar() };
+                assert_eq!(a.area().y, top + a.d(36));
+                assert_eq!(l.edit, crate::ui::edit_box(&a));
+                assert!(l.edit.y >= top && l.edit.bottom() <= a.area().y && l.edit.h >= a.d(20));
+                for button in [Action::Submit, Action::Cancel] {
+                    let r = l.rect(button);
+                    assert!(r.x >= l.edit.right() && r.right() <= a.w && r.bottom() <= a.area().y);
+                    assert_eq!(l.at(r.x + r.w / 2, r.y + r.h / 2), button);
+                }
+                a.act(Action::Cancel);
+            }
+        }
+        wait(&mut a);
+    }
+}
+
+#[test]
+fn compact_history_clips_rows_and_scrolls_exactly_to_last_entry() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    for i in 0..27 {
+        a.lib.data.recent.push(Entry {
+            path: format!("Books/story-{i}.epub").into(),
+            pages: 300,
+            progress: 55.,
+            ..Default::default()
+        });
+    }
+    for scale in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+        a.home_y = 0;
+        a.resize((820. * scale) as i32, (586. * scale) as i32, scale);
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let layout = crate::ui::render(&a, &mut buf);
+        let m = a.history_metrics();
+        assert_eq!(a.bar(), a.d(88));
+        assert_eq!(layout.rect(Action::Book(0)).h, a.d(108));
+        for i in 1..=5 {
+            let r = layout.rect(Action::Book(i));
+            assert_eq!(r.h, a.d(52));
+            assert_eq!(r.y, a.bar() + m.list_top + (i as i32 - 1) * m.stride);
+            let close = layout.rect(Action::Remove(i));
+            assert_eq!(
+                layout.at(close.x + close.w / 2, close.y + close.h / 2),
+                Action::Remove(i)
+            );
+        }
+        a.home_y = m.list_top + m.row_height / 2;
+        let layout = crate::ui::render(&a, &mut buf);
+        let half = layout.rect(Action::Book(1));
+        assert_eq!(half.y, a.bar());
+        assert_eq!(layout.at(half.x + 2, half.y + 2), Action::Book(1));
+        assert_ne!(layout.at(half.x + 2, half.y - 1), Action::Book(1));
+        a.home_y = a.scroll_max();
+        let layout = crate::ui::render(&a, &mut buf);
+        let last = layout.rect(Action::Book(26));
+        assert_eq!(last.h, m.row_height);
+        assert_eq!(last.bottom() + a.d(4) + a.d(12), a.area().bottom());
+        assert_eq!(layout.at(last.x + 2, last.bottom() - 2), Action::Book(26));
+    }
 }
