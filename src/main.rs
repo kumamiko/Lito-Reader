@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod app;
+mod css;
 mod draw;
 mod epub;
 mod find;

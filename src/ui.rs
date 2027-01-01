@@ -105,7 +105,12 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                 s.hint(v.current()).to_string()
             } else if b.epub.is_some() {
                 format!(
-                    "EPUB{}   ·   {}   {} pt",
+                    "{}{}   ·   {}   {} pt",
+                    if b.layout.original {
+                        "原书排版"
+                    } else {
+                        "EPUB"
+                    },
                     if v.layout.paired {
                         " 双栏"
                     } else if b.layout.paired {
@@ -113,7 +118,11 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                     } else {
                         ""
                     },
-                    app.epub_font.family,
+                    if b.layout.original {
+                        "基准字号"
+                    } else {
+                        &app.epub_font.family
+                    },
                     app.epub_font.points
                 )
             } else {

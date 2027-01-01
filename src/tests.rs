@@ -1367,6 +1367,7 @@ fn forced_pairing_keeps_a_common_scale_and_zoom_anchor() {
             paired: true,
             cover: false,
             wide_alone: false,
+            original: false,
             rtl: false,
         },
     );
@@ -1695,6 +1696,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
             paired: true,
             cover: true,
             wide_alone: true,
+            original: false,
             rtl: true,
         },
         ..Default::default()
@@ -1705,6 +1707,7 @@ fn layout_preferences_survive_two_writers_removal_and_clear() {
             paired: true,
             cover: false,
             wide_alone: false,
+            original: false,
             rtl: false,
         },
         ..Default::default()
@@ -2267,4 +2270,262 @@ fn horizontal_zoom_pan_and_read_ahead_respect_cache_and_stop_at_rest() {
     a.pan_to(800, 0);
     assert!(a.first_frame_ready());
     assert!(a.book.as_ref().unwrap().tiles.iter().any(|k| k.page == 1));
+}
+
+fn styled_fixture() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    let mut original = zip::ZipArchive::new(Cursor::new(epub_fixture(true))).unwrap();
+    let mut w = zip::ZipWriter::new(Cursor::new(vec![]));
+    for i in 0..original.len() {
+        let part = original.by_index(i).unwrap();
+        if !part.name().contains("Text/") {
+            w.raw_copy_file(part).unwrap();
+        }
+    }
+    let mut add = |name: &str, s: &str| {
+        w.start_file(name, SimpleFileOptions::default()).unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+    };
+    add(
+        "OEBPS/Text/start.xhtml",
+        r#"<html><head>
+       <link rel="stylesheet" href="../Styles/book.css"/>
+       <style>h1 {color:teal} .secret {display:none} p > span {color: red} </style>
+       </head><body class="story">
+       <h1>潮声</h1><p class="lead">海<span class="key" style="color:#987654">风</span><em>来了</em>。<span class="secret">略过</span></p>
+       <p class="secret">整段隐藏</p>
+       <img src="../Images/ill%20a.png"/>
+       <p style="text-align:right">木船</p>
+       <h2 id="pier">码头</h2><p>岸边的村庄。</p>
+       </body></html>"#,
+    );
+    add(
+        "OEBPS/Styles/book.css",
+        r#"
+       /* Local links and inherited styles */ body.story {background-color:#fef9f4; color:navy}
+       @media screen { .story > h1 {font-size:200%; text-align:center; color:#146} }
+       @media print {h1 {display:none}}
+       .lead{ text-indent:2em; background:#edf9fa; padding:0.4em 0}
+       .story p.lead > .key{color:#164b7c !important; font-weight:bold; text-decoration:underline}
+       #pier {page-break-before:always}
+       img {width:40%;max-width:18%}
+    "#,
+    );
+    add(
+        "OEBPS/Text/end.xhtml",
+        r#"<html><head><style>html{-epub-writing-mode:vertical-rl} p {line-height:1.8}</style></head><body>
+       <h2 style="display:none">暗标题</h2><p>灯塔来信。</p><p>清晨听见船笛。</p><p style="writing-mode:vertical-lr">小船</p><p style="writing-mode:vertical-lr">大海</p></body></html>"#,
+    );
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn publisher_cascade_preserves_source_positions_and_scopes_styles_to_chapter() {
+    use crate::{
+        css::{Align, Writing},
+        publication::Publication,
+    };
+    let t = Temp::new();
+    let path = t.0.join("sample.epub");
+    fs::write(&path, styled_fixture()).unwrap();
+    let simple = Publication::open(&path, false).unwrap();
+    assert!(simple.styles.is_none() && simple.blocks.iter().all(|b| b.spans.is_empty()));
+    let rich = Publication::open(&path, true).unwrap();
+    assert_eq!(simple.toc, rich.toc);
+    assert_eq!(simple.blocks.len(), rich.blocks.len());
+    for (a, b) in simple.blocks.iter().zip(&rich.blocks) {
+        assert_eq!((a.start, &a.data), (b.start, &b.data));
+    }
+    let styles = &rich.styles.as_ref().unwrap().items;
+    let st = |i: usize| &styles[rich.blocks[i].style as usize];
+    assert_eq!(st(0).size, 2.);
+    assert_eq!(st(0).color, Some(0x114466));
+    assert_eq!(st(0).align, Align::Center);
+    assert_eq!(st(1).paper, Some(0xfef9f4));
+    assert_eq!(st(1).indent.px(20, 480), 40);
+    let spans = &rich.blocks[1].spans;
+    assert_eq!(spans[0].start, "海".len());
+    let key = &styles[spans[0].style as usize];
+    assert_eq!(
+        (key.color, key.weight, key.underline),
+        (Some(0x164b7c), Some(700), true)
+    );
+    assert_eq!(styles[spans[1].style as usize].italic, Some(true));
+    assert!(st(2).hidden);
+    assert_eq!(rich.image_size(3), Some((2, 2)));
+    assert!(st(5).before);
+    assert_eq!(st(7).writing, Writing::RightToLeft);
+    assert_eq!(st(7).color, None);
+    assert_eq!(st(10).writing, Writing::LeftToRight);
+}
+
+fn epub_hit(a: &mut App, query: &str) -> crate::find::Hit {
+    a.search(query.into(), false);
+    wait(a);
+    a.book
+        .as_ref()
+        .unwrap()
+        .hit
+        .clone()
+        .unwrap_or_else(|| panic!("missing {query}"))
+}
+
+#[test]
+fn publisher_applies_page_paper_images_alignment_and_visible_text() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.resize(760, 800, 1.);
+    loaded(&mut a, t.0.join("illustrated.epub"), styled_fixture());
+    a.act(Action::Original(true));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.toc.iter().map(|c| c.page).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(b.view.pages.len(), 4);
+    let width = b.view.dims[0].0;
+    let pixels = b
+        .cache
+        .iter()
+        .find(|(tile, _)| tile.page == 0 && tile.x == 0 && tile.y == 0)
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap()
+        .data_as_u8_slice();
+    assert_eq!(pixels[..4], [244, 249, 254, 255]);
+    assert!(pixels.chunks_exact(4).any(|p| p == [250, 249, 237, 255]));
+    let n = pixels
+        .chunks_exact(4)
+        .filter(|p| *p == [26, 126, 244, 255])
+        .count();
+    assert!(
+        n > 5000 && n < 16000,
+        "image should respect max-width, got {n} pixels"
+    );
+    let heading = epub_hit(&mut a, "潮声").boxes[0];
+    assert!((heading.center().x - width / 2.).abs() < 3.);
+    let lead = epub_hit(&mut a, "海风来了").boxes[0];
+    assert!(lead.height() < heading.height() && lead.x0 >= 72.);
+    select_point(&mut a, 0, lead.x0 + 1., lead.center().y, true);
+    select_point(&mut a, 0, lead.x1 - 1., lead.center().y, false);
+    assert_eq!(selected(&mut a).unwrap(), "海风来了");
+    let right = epub_hit(&mut a, "木船");
+    assert_eq!(right.page, 0);
+    assert!(right.boxes[0].x1 > width * 0.86);
+    for hidden in ["略过", "整段隐藏"] {
+        a.search(hidden.into(), false);
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().hit.is_none());
+    }
+    a.act(Action::Theme);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    let pixels = b
+        .cache
+        .iter()
+        .find(|(tile, _)| tile.page == 0 && tile.x == 0 && tile.y == 0)
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap()
+        .data_as_u8_slice();
+    assert_eq!(pixels[..4], [39, 36, 32, 255]);
+    assert!(pixels.chunks_exact(4).any(|p| p == [26, 126, 244, 255]));
+    a.act(Action::Original(false));
+    wait(&mut a);
+    assert_eq!(epub_hit(&mut a, "整段隐藏").page, 0);
+}
+
+#[test]
+fn publisher_vertical_search_selection_and_column_direction() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    loaded(&mut a, t.0.join("letter.epub"), styled_fixture());
+    a.act(Action::Original(true));
+    wait(&mut a);
+    a.act(Action::Select(2));
+    wait(&mut a);
+    let first = epub_hit(&mut a, "灯塔来信");
+    assert_eq!(first.page, 2);
+    let (begin, end) = (first.boxes[0], *first.boxes.last().unwrap());
+    assert!(begin.center().x == end.center().x && begin.y0 < end.y1);
+    select_point(&mut a, first.page, begin.center().x, begin.y0 + 1., true);
+    select_point(&mut a, first.page, end.center().x, end.y1 - 1., false);
+    assert_eq!(selected(&mut a).unwrap(), "灯塔来信");
+    let second = epub_hit(&mut a, "清晨").boxes[0];
+    assert!(second.x1 < begin.x0);
+    let left = epub_hit(&mut a, "小船");
+    assert_eq!(left.page, 3);
+    let right = epub_hit(&mut a, "大海");
+    assert!(left.boxes[0].x1 < right.boxes[0].x0);
+}
+
+#[test]
+fn publisher_preference_is_local_and_anchor_survives_reflow_and_reopen() {
+    let t = Temp::new();
+    let hist = t.0.join("history.json");
+    let mut a = App::new(hist.clone(), false);
+    let path = t.0.join("book.epub");
+    loaded(&mut a, path.clone(), epub_fixture(true));
+    a.act(Action::Select(1));
+    wait(&mut a);
+    let anchor = a.book.as_ref().unwrap().record().epub_offset;
+    assert!(anchor.unwrap() > 0);
+    a.act(Action::Original(true));
+    a.act(Action::Pair(true));
+    for n in [610, 750, 890, 1150] {
+        a.resize(n, 560, 1.);
+    }
+    a.act(Action::Plus);
+    wait(&mut a);
+    for mode in [true, false, true] {
+        a.act(Action::Original(mode));
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.epub.as_ref().unwrap().spec.original, mode);
+        assert_eq!(b.record().epub_offset, anchor);
+        assert_eq!(b.view.current(), b.toc[1].page);
+    }
+    a.act(Action::History);
+    let mut a = App::new(hist, false);
+    loaded(&mut a, t.0.join("other.epub"), epub_fixture(false));
+    assert!(!a.book.as_ref().unwrap().layout.original);
+    a.open(path, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.layout.original && b.epub.as_ref().unwrap().spec.original);
+    assert_eq!(b.record().epub_offset, anchor);
+    assert_eq!(b.view.current(), b.toc[1].page);
+    loaded(&mut a, t.0.join("book.pdf"), sample(2));
+    a.act(Action::Original(true));
+    let b = a.book.as_ref().unwrap();
+    assert!(
+        !b.layout.original && !crate::layout_menu::options(b).contains(&Action::Original(true))
+    );
+}
+
+#[test]
+fn epub_layout_menu_all_seven_rows_fit_at_minimum_size() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    loaded(&mut a, t.0.join("cover.epub"), epub_with_cover(true, true));
+    a.act(Action::PageLayout);
+    for dpi in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+        a.resize((524. * dpi) as i32, (350. * dpi) as i32, dpi);
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let anchor = crate::ui::render(&a, &mut buf).rect(Action::PageLayout);
+        let menu = crate::layout_menu::render(&a, &mut buf, anchor);
+        let options = crate::layout_menu::options(a.book.as_ref().unwrap());
+        assert_eq!(options.len(), 7);
+        let mut last = anchor.bottom();
+        for &act in options {
+            let r = menu.rect(act);
+            assert!(r.w > 0 && r.right() <= a.w && r.y >= last && r.bottom() < a.h);
+            assert_eq!(menu.at(r.x + r.w / 2, r.y + r.h / 2), act);
+            last = r.bottom();
+        }
+    }
+    a.act(Action::Original(true));
+    wait(&mut a);
+    assert!(a.book.as_ref().unwrap().epub.as_ref().unwrap().has_cover);
 }

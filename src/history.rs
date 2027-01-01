@@ -50,6 +50,7 @@ pub struct ReadingLayout {
     pub paired: bool,
     pub cover: bool,
     pub wide_alone: bool,
+    pub original: bool,
     pub rtl: bool,
 }
 impl Default for ReadingLayout {
@@ -58,6 +59,7 @@ impl Default for ReadingLayout {
             paired: false,
             cover: true,
             wide_alone: true,
+            original: false,
             rtl: false,
         }
     }

@@ -5,8 +5,8 @@ use crate::{
     pdf::{Chapter, Event, Info, Task},
     publication::Publication,
     selection::{Direction, PageText},
-    typeface::Font,
-    view::{Box2, Tile},
+    typeface::{Face, Font},
+    view::{Box2, Tile, bx},
 };
 use hayro::{
     kurbo::{Affine, Rect},
@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+mod flow;
 pub fn is_epub(path: &Path) -> bool {
     path.extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
@@ -72,18 +73,26 @@ pub struct Spec {
     dpi: i32,
     dark: bool,
     pub paired: bool,
+    pub original: bool,
 }
 impl Spec {
-    pub fn new(area: Box2, scale: f64, font: &ReaderFont, dark: bool, dual: bool) -> Self {
+    pub fn new(
+        area: Box2,
+        scale: f64,
+        font: &ReaderFont,
+        dark: bool,
+        layout: ReadingLayout,
+    ) -> Self {
         let width = (area.w - 2 * (24. * scale) as i32).max(80);
         let column = (width - crate::view::gutter(scale)) / 2;
         // Keep about ten ideographs per column at the selected point size.
         let min_col = (232.0f64.max(font.points as f64 * 96. / 72. * 11.) * scale).round() as i32;
-        let paired = dual && column >= min_col;
+        let paired = layout.paired && column >= min_col;
         Self {
             font: font.clone(),
             w: if paired { column } else { width },
             paired,
+            original: layout.original,
             h: (area.h - 2 * (14. * scale).round() as i32).max(50),
             dpi: (96. * scale).round() as i32,
             dark,
@@ -112,6 +121,7 @@ impl Map {
             cover: requested.cover && self.has_cover,
             // Column dimensions follow the window, not the orientation of a PDF page.
             wide_alone: false,
+            original: self.spec.original,
             rtl: requested.rtl,
         }
     }
@@ -145,42 +155,51 @@ pub struct Line<'a> {
     pub text: &'a str,
     pub x: i32,
     pub y: i32,
-    pub heading: bool,
+    pub face: u16,
+    pub color: Option<u32>,
+    pub vertical: bool,
 }
 #[derive(Default)]
 struct Page<'a> {
     lines: Vec<Line<'a>>,
-    image: Option<usize>,
+    images: Vec<(usize, Box2)>,
+    paper: Option<u32>,
+    fills: Vec<(Box2, u32)>,
+    vertical: bool,
 }
 struct Layout<'a> {
     spec: Spec,
     font: Font,
-    widths: HashMap<(char, bool), i32>,
+    faces: Vec<Face>,
+    face_ids: Vec<u16>,
+    image_sizes: HashMap<usize, (i32, i32)>,
+    widths: HashMap<(char, u16), i32>,
     pages: Vec<Page<'a>>,
 }
 fn east(c: char) -> bool {
     matches!(c,'\u{2e80}'..='\u{9fff}'|'\u{ac00}'..='\u{d7af}'|'\u{ff01}'..='\u{ff60}'|'\u{20000}'..='\u{323af}')
 }
+fn breakable(prev: char, c: char) -> bool {
+    (prev.is_whitespace() || east(c) || east(prev) || prev == '-')
+        && !"，。、：？！；）】》」』…’”！,.!?)%".contains(c)
+        && !"（【《「『‘“(".contains(prev)
+}
 impl<'a> Layout<'a> {
-    fn width(&mut self, c: char, heading: bool) -> i32 {
+    fn width(&mut self, c: char, face: u16) -> i32 {
         *self
             .widths
-            .entry((c, heading))
-            .or_insert_with(|| self.font.width(c, heading).max(1))
+            .entry((c, face))
+            .or_insert_with(|| self.font.width(c, face).max(1))
     }
     fn split(&mut self, s: &str, w: i32, heading: bool) -> usize {
         let mut width = 0;
         let mut last = 0;
         let mut prev = ' ';
         for (i, c) in s.char_indices() {
-            if i > 0
-                && (prev.is_whitespace() || east(c) || east(prev) || prev == '-')
-                && !"，。、：？！；）】》」』…’”！,.!?)%".contains(c)
-                && !"（【《「『‘“(".contains(prev)
-            {
+            if i > 0 && breakable(prev, c) {
                 last = i;
             }
-            width += self.width(c, heading);
+            width += self.width(c, heading as u16);
             if width > w && i > 0 {
                 return if last > 0 { last } else { i };
             }
@@ -198,18 +217,14 @@ impl<'a> Layout<'a> {
         let mut layout = if let Some(mut prior) = previous.filter(|p| {
             p.spec.font == spec.font
                 && p.spec.dpi == spec.dpi
+                && p.spec.original == spec.original
                 && p.spec.size(true) == spec.size(true)
         }) {
             prior.pages.clear();
             prior.spec = spec.clone();
             prior
         } else {
-            Self {
-                font: Font::new(&spec),
-                spec: spec.clone(),
-                widths: HashMap::new(),
-                pages: vec![],
-            }
+            Self::new(book, spec.clone())
         };
         let mut map = Map {
             has_cover: book.has_cover,
@@ -217,6 +232,36 @@ impl<'a> Layout<'a> {
             starts: vec![],
             anchor: None,
         };
+        if spec.original
+            && let Some(styles) = &book.styles
+        {
+            layout.publisher(book, &styles.items, &mut map)?;
+        }
+        // A book with every element hidden still has a readable fallback.
+        if layout.pages.is_empty() {
+            layout.simple(book, &spec, &mut map)?;
+        }
+        let toc = book
+            .toc
+            .iter()
+            .map(|(title, offset, level)| Chapter {
+                title: title.clone(),
+                level: *level,
+                page: map.page(*offset),
+                destination: crate::pdf::Destination::Epub(*offset),
+            })
+            .collect();
+        let dims = vec![(spec.w as f64, spec.h as f64); map.starts.len()];
+        Ok((
+            layout,
+            Info {
+                dims,
+                toc,
+                epub: Some(map),
+            },
+        ))
+    }
+    fn simple(&mut self, book: &'a Publication, spec: &Spec, map: &mut Map) -> Result<(), Event> {
         let em = spec.size(false);
         let pad = (em * 2).min(spec.w / 12).max((spec.w - 38 * em) / 2);
         let top = (em * 3 / 2).min(spec.h / 12);
@@ -228,8 +273,8 @@ impl<'a> Layout<'a> {
                 fresh = true;
             }
             if block.image {
-                layout.pages.push(Page {
-                    image: Some(index),
+                self.pages.push(Page {
+                    images: vec![(index, bx(0, 0, spec.w, spec.h))],
                     ..Default::default()
                 });
                 map.starts.push(block.start);
@@ -255,22 +300,24 @@ impl<'a> Layout<'a> {
             };
             while !s.is_empty() {
                 rows += 1;
-                if rows > 1_000_000 || layout.pages.len() > 250_000 {
+                if rows > 1_000_000 || self.pages.len() > 250_000 {
                     return Err(Event::Failed("EPUB 页数过多，无法完成排版。".into()));
                 }
                 if fresh || y + size * 5 / 4 > spec.h - top {
                     y = top;
                     fresh = false;
                     map.starts.push(block.start + block.data.len() - s.len());
-                    layout.pages.push(Page::default());
+                    self.pages.push(Page::default());
                 }
-                let len = layout.split(s, spec.w - 2 * pad - indent, block.heading);
+                let len = self.split(s, spec.w - 2 * pad - indent, block.heading);
                 let text = s[..len].trim_end();
-                layout.pages.last_mut().unwrap().lines.push(Line {
+                self.pages.last_mut().unwrap().lines.push(Line {
                     text,
                     x: pad + indent,
                     y,
-                    heading: block.heading,
+                    face: block.heading as u16,
+                    color: None,
+                    vertical: false,
                 });
                 y += line_height;
                 s = s[len..].trim_start_matches(' ');
@@ -278,38 +325,24 @@ impl<'a> Layout<'a> {
             }
             y += if block.heading { em * 2 / 3 } else { em / 3 };
         }
-        let toc = book
-            .toc
-            .iter()
-            .map(|(title, offset, level)| Chapter {
-                title: title.clone(),
-                level: *level,
-                page: map.page(*offset),
-                destination: crate::pdf::Destination::Epub(*offset),
-            })
-            .collect();
-        let dims = vec![(spec.w as f64, spec.h as f64); map.starts.len()];
-        Ok((
-            layout,
-            Info {
-                dims,
-                toc,
-                epub: Some(map),
-            },
-        ))
+        Ok(())
     }
     fn chars(&self, index: usize) -> Vec<(char, Rect)> {
         let mut out = Vec::new();
         for line in &self.pages[index].lines {
-            let mut x = line.x;
-            let h = self.spec.size(line.heading) * 5 / 4;
+            let (mut x, mut y) = (line.x, line.y);
+            let size = self.faces[line.face as usize].size;
             for c in line.text.chars() {
-                let w = self.widths[&(c, line.heading)];
+                let (w, h) = if line.vertical {
+                    (size, size)
+                } else {
+                    (self.widths[&(c, line.face)], size * 5 / 4)
+                };
                 out.push((
                     c,
-                    Rect::new(x as f64, line.y as f64, (x + w) as f64, (line.y + h) as f64),
+                    Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64),
                 ));
-                x += w;
+                if line.vertical { y += h } else { x += w }
             }
         }
         out
@@ -326,12 +359,35 @@ impl<'a> Layout<'a> {
         let paper = if self.spec.dark {
             [39, 36, 32, 255]
         } else {
-            [250, 253, 255, 255]
+            (page.paper.unwrap_or(0xfffdfa) | 0xff000000).to_le_bytes()
         };
         for p in pixels.chunks_exact_mut(4) {
             p.copy_from_slice(&paper);
         }
-        if let Some(index) = page.image {
+        let clip = bx(t.x, t.y, t.w, t.h);
+        for &(area, rgb) in &page.fills {
+            let rect = area.intersect(clip);
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            let fill = if self.spec.dark {
+                [58, 53, 48, 255]
+            } else {
+                (rgb | 0xff000000).to_le_bytes()
+            };
+            for y in rect.y..rect.bottom() {
+                let start = (((y - t.y) * t.w + (rect.x - t.x)) * 4) as usize;
+                for pixel in pixels[start..start + rect.w as usize * 4].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&fill);
+                }
+            }
+        }
+        for &(index, bounds) in &page.images {
+            let visible = clip.intersect(bounds);
+            if visible.w == 0 || visible.h == 0 {
+                continue;
+            }
+
             if cached.as_ref().is_none_or(|(key, _)| *key != index) {
                 *cached = None;
                 *cached = book
@@ -343,9 +399,9 @@ impl<'a> Layout<'a> {
                 let mut target = tiny_skia::PixmapMut::from_bytes(pixels, t.w as u32, t.h as u32)?;
                 let w = image.width() as f32;
                 let h = image.height() as f32;
-                let scale = (t.pw as f32 / w).min(t.ph as f32 / h);
-                let tx = (t.pw as f32 - scale * w) * 0.5 - t.x as f32;
-                let ty = (t.ph as f32 - scale * h) * 0.5 - t.y as f32;
+                let scale = (bounds.w as f32 / w).min(bounds.h as f32 / h);
+                let tx = bounds.x as f32 + (bounds.w as f32 - scale * w) * 0.5 - t.x as f32;
+                let ty = bounds.y as f32 + (bounds.h as f32 - scale * h) * 0.5 - t.y as f32;
                 let paint = tiny_skia::PixmapPaint {
                     quality: tiny_skia::FilterQuality::Bilinear,
                     ..Default::default()
@@ -361,13 +417,16 @@ impl<'a> Layout<'a> {
             } else {
                 let msg = Line {
                     text: "图片格式不受支持或文件损坏",
-                    x: self.spec.size(false),
-                    y: t.ph / 2,
-                    heading: false,
+                    x: bounds.x,
+                    y: bounds.y + bounds.h / 2,
+                    face: 0,
+                    color: None,
+                    vertical: false,
                 };
                 self.font.paint(pixels, t, &[msg], self.spec.dark)?;
             }
-        } else {
+        }
+        if !page.lines.is_empty() {
             self.font.paint(pixels, t, &page.lines, self.spec.dark)?;
         }
         Some(pic)
@@ -431,7 +490,7 @@ pub fn work(
     rx: Receiver<Task>,
     emit: &impl Fn(Event) -> bool,
 ) -> Result<(), Event> {
-    let book = Publication::open(&path).map_err(|e| Event::Failed(e.into()))?;
+    let mut book = Publication::open(&path, spec.original).map_err(|e| Event::Failed(e.into()))?;
     let (mut layout, info) = Layout::paginate(&book, spec, None)?;
     if !emit(Event::Opened(info)) {
         return Ok(());
@@ -440,7 +499,7 @@ pub fn work(
     let mut draws = VecDeque::new();
     let mut texts = VecDeque::new();
     let mut search = None;
-    let mut pending = None;
+    let mut pending: Option<Spec> = None;
     loop {
         if draws.is_empty() {
             cached = None;
@@ -451,9 +510,15 @@ pub fn work(
                 Ok(t) => Some(t),
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
+                    let next = pending.take().unwrap();
                     let info;
-                    (layout, info) =
-                        Layout::paginate(&book, pending.take().unwrap(), Some(layout))?;
+                    if next.original && book.styles.is_none() {
+                        drop(layout);
+                        book = book.with_styles().map_err(|e| Event::Failed(e.into()))?;
+                        (layout, info) = Layout::paginate(&book, next, None)?;
+                    } else {
+                        (layout, info) = Layout::paginate(&book, next, Some(layout))?;
+                    }
                     if !emit(Event::Opened(info)) {
                         break;
                     }
@@ -496,7 +561,11 @@ pub fn work(
                 continue;
             }
             let mut out = PageText::default();
-            let dir = Direction::new(Affine::IDENTITY, false);
+            let dir = if layout.pages[i].vertical {
+                Direction::new(Affine::scale_non_uniform(1., -1.), true)
+            } else {
+                Direction::new(Affine::IDENTITY, false)
+            };
             for (ch, r) in layout.chars(i) {
                 out.push(ch, r, dir);
             }

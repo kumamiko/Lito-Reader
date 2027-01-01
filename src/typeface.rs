@@ -1,6 +1,62 @@
 //! Metrics and drawing are obtained from the same font on the document thread.
-use crate::epub::{Line, Spec};
+use crate::epub::Line;
 use crate::view::Tile;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Face {
+    pub family: String,
+    pub size: i32,
+    pub weight: i32,
+    pub italic: bool,
+    pub underline: bool,
+}
+fn upright(c: char) -> char {
+    match c {
+        '。' => '︒',
+        '、' => '︑',
+        '，' => '︐',
+        '：' => '︓',
+        '；' => '︔',
+        '！' => '︕',
+        '？' => '︖',
+        '「' => '﹁',
+        '」' => '﹂',
+        '『' => '﹃',
+        '』' => '﹄',
+        '（' => '︵',
+        '）' => '︶',
+        '《' => '︽',
+        '》' => '︾',
+        '〈' => '︿',
+        '〉' => '﹀',
+        '【' => '︻',
+        '】' => '︼',
+        '…' => '︙',
+        '—' | 'ー' => '︱',
+        _ => c,
+    }
+}
+fn ink(line: &Line, dark: bool) -> u32 {
+    let Some(c) = line.color else {
+        return if dark { 0xe1dfdb } else { 0x2a3233 };
+    };
+    if !dark {
+        return c;
+    }
+    let r = c >> 16;
+    let g = (c >> 8) & 255;
+    let b = c & 255;
+    if 3 * r + 6 * g + b >= 1550 {
+        return c;
+    }
+    // Keep accents legible on dark paper, even for black publisher text.
+    let lift = |v: u32| (v * 2 + 255 * 3) / 5;
+    if r.abs_diff(g) + g.abs_diff(b) < 24 {
+        0xe1dfdb
+    } else {
+        (lift(r) << 16) | (lift(g) << 8) | lift(b)
+    }
+}
 
 #[cfg(windows)]
 pub use native::Font;
@@ -11,45 +67,84 @@ mod native {
     use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
     pub struct Font {
         dc: HDC,
-        fonts: [HFONT; 2],
+        fonts: Vec<HFONT>,
+        sizes: Vec<i32>,
         original: HGDIOBJ,
     }
+    fn installed(dc: HDC, name: &str) -> bool {
+        unsafe extern "system" fn found(
+            _: *const LOGFONTW,
+            _: *const TEXTMETRICW,
+            _: u32,
+            data: isize,
+        ) -> i32 {
+            // EnumFontFamiliesExW calls this synchronously with our local flag.
+            unsafe {
+                *(data as *mut bool) = true;
+            }
+            0
+        }
+        unsafe {
+            let mut log: LOGFONTW = std::mem::zeroed();
+            log.lfCharSet = DEFAULT_CHARSET;
+            for (d, s) in log.lfFaceName.iter_mut().take(31).zip(name.encode_utf16()) {
+                *d = s;
+            }
+            let mut yes = false;
+            EnumFontFamiliesExW(dc, &log, Some(found), (&raw mut yes) as isize, 0);
+            yes
+        }
+    }
     impl Font {
-        pub fn new(spec: &Spec) -> Self {
-            let name: Vec<_> = spec.font.family.encode_utf16().chain([0]).collect();
+        pub fn new(faces: &[Face]) -> Self {
             unsafe {
                 let dc = CreateCompatibleDC(null_mut());
-                let fonts = [false, true].map(|title| {
-                    CreateFontW(
-                        -spec.size(title),
-                        0,
-                        0,
-                        0,
-                        spec.font.weight_for(title),
-                        u32::from(spec.font.italic),
-                        0,
-                        0,
-                        DEFAULT_CHARSET as u32,
-                        0,
-                        0,
-                        CLEARTYPE_QUALITY as u32,
-                        0,
-                        name.as_ptr(),
-                    )
-                });
+                let base = &faces[0].family;
+                let mut available = std::collections::HashMap::new();
+                let fonts: Vec<_> = faces
+                    .iter()
+                    .map(|face| {
+                        let family = face
+                            .family
+                            .split(',')
+                            .find(|s| {
+                                *s == base
+                                    || *available.entry(*s).or_insert_with(|| installed(dc, s))
+                            })
+                            .unwrap_or(base);
+                        let name: Vec<_> = family.encode_utf16().chain([0]).collect();
+                        CreateFontW(
+                            -face.size,
+                            0,
+                            0,
+                            0,
+                            face.weight,
+                            u32::from(face.italic),
+                            u32::from(face.underline),
+                            0,
+                            DEFAULT_CHARSET as u32,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY as u32,
+                            0,
+                            name.as_ptr(),
+                        )
+                    })
+                    .collect();
                 let original = SelectObject(dc, fonts[0]);
                 Self {
                     dc,
                     fonts,
+                    sizes: faces.iter().map(|f| f.size).collect(),
                     original,
                 }
             }
         }
-        pub fn width(&self, c: char, title: bool) -> i32 {
+        pub fn width(&self, c: char, face: u16) -> i32 {
             let mut buf = [0; 2];
             let s = c.encode_utf16(&mut buf);
             unsafe {
-                SelectObject(self.dc, self.fonts[title as usize]);
+                SelectObject(self.dc, self.fonts[face as usize]);
                 let mut size = SIZE { cx: 0, cy: 0 };
                 GetTextExtentPoint32W(self.dc, s.as_ptr(), s.len() as i32, &mut size);
                 size.cx
@@ -61,19 +156,30 @@ mod native {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), frame.ptr, bytes.len());
                 let dc = frame.dc;
                 let old = SelectObject(dc, self.fonts[0]);
-                SetTextColor(dc, if dark { 0xdbdfe1 } else { 0x33322a });
                 let mut wide = Vec::new();
                 for line in lines {
-                    wide.clear();
-                    wide.extend(line.text.encode_utf16());
-                    SelectObject(dc, self.fonts[line.heading as usize]);
-                    TextOutW(
-                        dc,
-                        line.x - t.x,
-                        line.y - t.y,
-                        wide.as_ptr(),
-                        wide.len() as i32,
-                    );
+                    let face = line.face as usize;
+                    SelectObject(dc, self.fonts[face]);
+                    SetTextColor(dc, ink(line, dark).swap_bytes() >> 8);
+                    if line.vertical {
+                        let mut y = line.y - t.y;
+                        let mut small = [0; 2];
+                        for c in line.text.chars() {
+                            let units = upright(c).encode_utf16(&mut small);
+                            TextOutW(dc, line.x - t.x, y, units.as_ptr(), units.len() as i32);
+                            y += self.sizes[face];
+                        }
+                    } else {
+                        wide.clear();
+                        wide.extend(line.text.encode_utf16());
+                        TextOutW(
+                            dc,
+                            line.x - t.x,
+                            line.y - t.y,
+                            wide.as_ptr(),
+                            wide.len() as i32,
+                        );
+                    }
                 }
                 SelectObject(dc, old);
                 GdiFlush();
@@ -90,7 +196,7 @@ mod native {
             unsafe {
                 SelectObject(self.dc, self.original);
                 DeleteDC(self.dc);
-                for font in self.fonts {
+                for &font in &self.fonts {
                     DeleteObject(font);
                 }
             }
@@ -127,44 +233,45 @@ mod proof {
     }
     pub struct Font {
         dc: P,
-        face: CString,
-        sizes: [i32; 2],
-        italic: bool,
-        bold: [bool; 2],
+        faces: Vec<(CString, Face)>,
     }
     impl Font {
-        pub fn new(spec: &Spec) -> Self {
+        pub fn new(faces: &[Face]) -> Self {
             unsafe {
                 let sf = cairo_image_surface_create(1, 1, 1);
                 let dc = cairo_create(sf);
                 cairo_surface_destroy(sf);
-                Self {
-                    dc,
-                    face: CString::new(if spec.font.family == "Microsoft YaHei" {
-                        "Noto Sans CJK SC"
-                    } else {
-                        &spec.font.family
+                let faces = faces
+                    .iter()
+                    .map(|face| {
+                        let family = match face.family.split(',').next().unwrap_or_default() {
+                            "Microsoft YaHei" | "微软雅黑" | "SimHei" | "黑体" => {
+                                "Noto Sans CJK SC"
+                            }
+                            "SimSun" | "宋体" | "KaiTi" | "楷体" => "Noto Serif CJK SC",
+                            "MS Mincho" | "Yu Mincho" => "Noto Serif CJK JP",
+                            name => name,
+                        };
+                        (CString::new(family).unwrap(), face.clone())
                     })
-                    .unwrap(),
-                    sizes: [spec.size(false), spec.size(true)],
-                    italic: spec.font.italic,
-                    bold: [false, true].map(|title| spec.font.weight_for(title) >= 600),
-                }
+                    .collect();
+                Self { dc, faces }
             }
         }
-        fn select(&self, dc: P, title: bool) {
+        fn select(&self, dc: P, index: u16) {
+            let (family, face) = &self.faces[index as usize];
             unsafe {
                 cairo_select_font_face(
                     dc,
-                    self.face.as_ptr(),
-                    self.italic as i32,
-                    self.bold[title as usize] as i32,
+                    family.as_ptr(),
+                    face.italic as i32,
+                    (face.weight >= 600) as i32,
                 );
-                cairo_set_font_size(dc, self.sizes[title as usize] as f64);
+                cairo_set_font_size(dc, face.size as f64);
             }
         }
-        pub fn width(&self, c: char, title: bool) -> i32 {
-            self.select(self.dc, title);
+        pub fn width(&self, c: char, face: u16) -> i32 {
+            self.select(self.dc, face);
             let mut buf = [0u8; 5];
             c.encode_utf8(&mut buf);
             let mut ex = [0.; 6];
@@ -178,19 +285,26 @@ mod proof {
                 let sf =
                     cairo_image_surface_create_for_data(bytes.as_mut_ptr(), 1, t.w, t.h, t.w * 4);
                 let dc = cairo_create(sf);
-                if dark {
-                    cairo_set_source_rgb(dc, 0.89, 0.88, 0.86)
-                } else {
-                    cairo_set_source_rgb(dc, 0.16, 0.2, 0.22)
-                }
                 for line in lines {
-                    self.select(dc, line.heading);
-                    cairo_move_to(
-                        dc,
-                        (line.x - t.x) as f64,
-                        (line.y - t.y + self.sizes[line.heading as usize]) as f64,
-                    );
-                    cairo_show_text(dc, CString::new(line.text).unwrap().as_ptr());
+                    let color = ink(line, dark);
+                    let channel = |shift: u32| ((color >> shift) & 255) as f64 / 255.;
+                    cairo_set_source_rgb(dc, channel(16), channel(8), channel(0));
+                    self.select(dc, line.face);
+                    let face = &self.faces[line.face as usize].1;
+                    let px = face.size;
+                    if line.vertical {
+                        let mut y = line.y - t.y;
+                        for c in line.text.chars() {
+                            let mut bytes = [0u8; 5];
+                            upright(c).encode_utf8(&mut bytes);
+                            cairo_move_to(dc, (line.x - t.x) as f64, (y + px * 9 / 10) as f64);
+                            cairo_show_text(dc, bytes.as_ptr().cast());
+                            y += px;
+                        }
+                    } else {
+                        cairo_move_to(dc, (line.x - t.x) as f64, (line.y - t.y + px) as f64);
+                        cairo_show_text(dc, CString::new(line.text).unwrap().as_ptr());
+                    }
                 }
                 cairo_destroy(dc);
                 cairo_surface_destroy(sf);
@@ -208,10 +322,10 @@ mod proof {
 pub struct Font;
 #[cfg(all(not(windows), not(test)))]
 impl Font {
-    pub fn new(_: &Spec) -> Self {
+    pub fn new(_: &[Face]) -> Self {
         Self
     }
-    pub fn width(&self, _: char, _: bool) -> i32 {
+    pub fn width(&self, _: char, _: u16) -> i32 {
         unreachable!()
     }
     pub fn paint(&self, _: &mut [u8], _: Tile, _: &[Line], _: bool) -> Option<()> {

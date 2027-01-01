@@ -19,12 +19,21 @@ pub fn options(b: &Document) -> &'static [Action] {
             Direction(true),
         ]
     } else if b.epub.as_ref().is_some_and(|map| !map.has_cover) {
-        &[Pair(false), Pair(true), Direction(false), Direction(true)]
+        &[
+            Pair(false),
+            Pair(true),
+            Original(false),
+            Original(true),
+            Direction(false),
+            Direction(true),
+        ]
     } else {
         &[
             Pair(false),
             Pair(true),
             Cover,
+            Original(false),
+            Original(true),
             Direction(false),
             Direction(true),
         ]
@@ -40,11 +49,16 @@ pub fn render(a: &App, buf: &mut [u8], anchor: Box2) -> Layout {
     let d = |n| a.d(n);
     let items = options(b);
     let width = d(212).min(a.w - d(16));
-    let height = d(60 + items.len() as i32 * 36);
+    let ep = b.epub.is_some();
+    let header = d(39);
+    let fixed = header + d(9) + d(11) * if ep { 2 } else { 1 };
+    let row_height = d(36)
+        .min((a.h - anchor.bottom() - d(12) - fixed) / items.len() as i32)
+        .max(d(24));
+    let height = fixed + items.len() as i32 * row_height;
     let x = (anchor.x - d(5)).min(a.w - width - d(8)).max(d(8));
     let y = (anchor.bottom() + d(6)).min(a.h - height - d(6)).max(0);
     let panel = bx(x, y, width, height);
-    let ep = b.epub.is_some();
     let dual = b.layout.paired;
     // Consume the first outside click. Never turn a page or start a selection.
     p.zone(bx(0, 0, a.w, a.h), Cancel);
@@ -73,18 +87,20 @@ pub fn render(a: &App, buf: &mut [u8], anchor: Box2) -> Layout {
         c.sub,
         Right,
     );
-    let mut top = y + d(39);
+    let mut top = y + header;
     for (idx, &action) in items.iter().enumerate() {
-        if action == Direction(false) {
+        if matches!(action, Original(false) | Direction(false)) {
             p.rect(bx(x + d(14), top + d(5), width - d(28), 1), c.line);
             top += d(11);
         }
-        let row = bx(x + d(6), top, width - d(12), d(36));
+        let row = bx(x + d(6), top, width - d(12), row_height);
         let (text, checked) = match action {
             Pair(false) => (if ep { "单栏" } else { "单页" }, !dual),
             Pair(true) => (if ep { "双栏" } else { "双页" }, dual),
             Cover => ("封面单独显示", b.layout.cover),
             WideAlone => ("宽页单独显示", b.layout.wide_alone),
+            Original(false) => ("简洁排版", !b.layout.original),
+            Original(true) => ("原书排版", b.layout.original),
             Direction(false) => ("从左向右", !b.layout.rtl),
             Direction(true) => ("从右向左", b.layout.rtl),
             _ => unreachable!(),

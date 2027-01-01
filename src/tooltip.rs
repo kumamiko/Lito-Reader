@@ -32,6 +32,9 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         ClearQuery => ("清除搜索内容", ""),
         Remove(_) => ("移除这条记录，保留原文件", ""),
         Clear | Confirm => ("清空阅读记录，保留原文件", ""),
+        Font if a.book.as_ref().is_some_and(|b| b.layout.original) => {
+            ("选择备用字体和基准字号", "F")
+        }
         Font => ("选择阅读字体、字形和字号", "F"),
         Theme if a.dark => ("切换到浅色主题", "Ctrl + D"),
         Theme => ("切换到深色主题", "Ctrl + D"),
@@ -45,7 +48,7 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         Sidebar if a.sidebar => ("收起目录", "Ctrl + B"),
         Sidebar => ("打开目录", "Ctrl + B"),
         Go => ("跳转到指定页", "Ctrl + G"),
-        PageLayout if a.is_epub() => ("阅读布局 · 单栏或双栏", "Ctrl + L"),
+        PageLayout if a.is_epub() => ("阅读布局 · 栏数与排版", "Ctrl + L"),
         PageLayout => ("阅读布局 · 单页或双页", "Ctrl + L"),
         Prev if a.book.as_ref().is_some_and(|b| b.view.layout.paired) => {
             ("上一组", if a.arrow(true) == Prev { "→" } else { "←" })

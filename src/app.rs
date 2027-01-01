@@ -37,6 +37,7 @@ pub enum Action {
     Pair(bool),
     Cover,
     WideAlone,
+    Original(bool),
     Direction(bool),
     TextMode,
     Sidebar,
@@ -548,13 +549,7 @@ impl App {
             b.view.resize(area, self.scale);
             if let Some(epub) = &b.epub {
                 b.view.set_layout(epub.effective(b.layout));
-                let spec = Spec::new(
-                    area,
-                    self.scale,
-                    &self.epub_font,
-                    self.dark,
-                    b.layout.paired,
-                );
+                let spec = Spec::new(area, self.scale, &self.epub_font, self.dark, b.layout);
                 if b.requested.as_ref().unwrap_or(&epub.spec) != &spec {
                     b.serial += 1;
                     b.hit = None;
@@ -614,7 +609,11 @@ impl App {
             self.scale,
             &self.epub_font,
             self.dark,
-            self.lib.data.find(&path).is_some_and(|e| e.layout.paired),
+            self.lib
+                .data
+                .find(&path)
+                .map(|e| e.layout)
+                .unwrap_or_default(),
         );
         match Worker::start(path.clone(), password, spec, wake) {
             Ok(worker) => {
@@ -855,7 +854,9 @@ impl App {
                     self.panel(Panel::Layout);
                 }
             }
-            TogglePair | Pair(_) | Cover | WideAlone | Direction(_) if self.book.is_some() => {
+            TogglePair | Pair(_) | Cover | WideAlone | Original(_) | Direction(_)
+                if self.book.is_some() =>
+            {
                 let b = self.book.as_mut().unwrap();
                 match action {
                     TogglePair => b.layout.paired = !b.layout.paired,
@@ -867,7 +868,8 @@ impl App {
                     WideAlone if b.epub.is_none() => {
                         b.layout.wide_alone = !b.layout.wide_alone;
                     }
-                    WideAlone => return,
+                    Original(enabled) if b.epub.is_some() => b.layout.original = enabled,
+                    WideAlone | Original(_) => return,
                     Direction(rtl) => {
                         b.layout.rtl = rtl;
                         b.layout.paired = true;

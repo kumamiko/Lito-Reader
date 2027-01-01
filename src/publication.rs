@@ -1,5 +1,7 @@
 //! Read EPUB resources in place. Never extract files, fetch URLs, or run scripts.
+use crate::css::{Sheet, Styles};
 use roxmltree::{Document, Node};
+use std::rc::Rc;
 use std::{collections::HashMap, fs::File, io::Read, path::Path};
 use zip::ZipArchive;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -7,7 +9,16 @@ type Archive = ZipArchive<File>;
 const TOO_LARGE: &str = "EPUB 内容过大，已停止加载。";
 const INVALID: &str = "无法解析 EPUB 书籍结构，文件可能已损坏或受保护。";
 
+// Byte ranges point into the same normalized text used by simple mode.
+// Leaving hidden text in the source keeps chapter and history offsets stable.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: usize,
+    pub style: u16,
+}
 pub struct Block {
+    pub style: u16,
+    pub spans: Box<[Span]>,
     pub data: String,
     pub start: usize,
     pub heading: bool,
@@ -15,6 +26,7 @@ pub struct Block {
     pub chapter: bool,
 }
 pub struct Publication {
+    pub styles: Option<Styles>,
     pub has_cover: bool,
     archive: std::cell::RefCell<Archive>,
     pub blocks: Vec<Block>,
@@ -245,7 +257,67 @@ fn navigation(
     Ok(toc)
 }
 #[derive(Default)]
+struct Sheets {
+    linked: HashMap<String, Rc<Sheet>>,
+    used: usize,
+}
+impl Sheets {
+    fn load(&mut self, archive: &mut Archive, doc: &Document, base: &str, styles: &mut Styles) {
+        styles.sheets.clear();
+        for node in doc
+            .descendants()
+            .filter(|n| n.has_tag_name("style") || n.has_tag_name("link"))
+            .take(64)
+        {
+            if node
+                .attribute("media")
+                .is_some_and(|m| !matches!(m.trim(), "" | "all" | "screen" | "only screen"))
+            {
+                continue;
+            }
+            if node.has_tag_name("style") {
+                if let Some(css) = node.text()
+                    && css.len() <= 512 * 1024
+                {
+                    styles.sheets.push(Rc::new(Sheet::parse(css)));
+                }
+                continue;
+            }
+            if !node.attribute("rel").is_some_and(|v| {
+                v.split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("stylesheet"))
+            }) {
+                continue;
+            }
+            let Some(name) = node.attribute("href").and_then(|v| resolve(base, v)) else {
+                continue;
+            };
+            if let Some(sheet) = self.linked.get(&name) {
+                styles.sheets.push(sheet.clone());
+                continue;
+            }
+            if self.linked.len() >= 128 || self.used >= 4 << 20 {
+                continue;
+            }
+            let Ok(bytes) = read(archive, &name, (512 * 1024).min((4 << 20) - self.used)) else {
+                continue;
+            };
+            self.used += bytes.len();
+            let Ok(css) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let sheet = Rc::new(Sheet::parse(css.trim_start_matches('\u{feff}')));
+            styles.sheets.push(sheet.clone());
+            self.linked.insert(name, sheet);
+        }
+    }
+}
+#[derive(Default)]
 struct Builder {
+    styles: Option<Styles>,
+    paragraph: u16,
+    spans: Vec<Span>,
+    span_count: usize,
     blocks: Vec<Block>,
     loc: usize,
     chapter: bool,
@@ -257,7 +329,11 @@ impl Builder {
     fn push(&mut self, data: String, heading: bool, image: bool) {
         let start = self.loc;
         self.loc += if image { 1 } else { data.len() + 1 };
+        self.spans.retain(|span| span.start < data.len());
+        let spans = std::mem::take(&mut self.spans).into_boxed_slice();
         self.blocks.push(Block {
+            style: self.paragraph,
+            spans,
             data,
             start,
             heading,
@@ -274,13 +350,31 @@ impl Builder {
                     .push((line.chars().take(160).collect(), self.loc, 0));
             }
             self.push(line, heading, false);
+        } else {
+            self.spans.clear();
         }
     }
-    fn walk(&mut self, n: Node<'_, '_>, base: &str, heading: bool, depth: u32) -> Result<()> {
+    fn walk(
+        &mut self,
+        n: Node<'_, '_>,
+        base: &str,
+        heading: bool,
+        depth: u32,
+        parent: u16,
+    ) -> Result<()> {
         if self.blocks.len() > 400_000 || self.loc > 80 << 20 || depth > 128 {
             return Err(TOO_LARGE);
         }
         if n.is_text() {
+            if self.spans.last().map_or(self.paragraph, |s| s.style) != parent
+                && self.span_count < 1_000_000
+            {
+                self.spans.push(Span {
+                    start: self.buffer.len(),
+                    style: parent,
+                });
+                self.span_count += 1;
+            }
             let mut space = self.buffer.ends_with(' ');
             for c in n.text().unwrap_or("").chars() {
                 if c.is_whitespace() && !matches!(c, '　' | '\u{a0}') {
@@ -320,7 +414,9 @@ impl Builder {
         let boundary = title
             || matches!(
                 tag,
-                "p" | "li"
+                "body"
+                    | "p"
+                    | "li"
                     | "div"
                     | "br"
                     | "hr"
@@ -339,8 +435,11 @@ impl Builder {
                     | "header"
                     | "footer"
             );
+        let style = self.styles.as_mut().map_or(0, |s| s.child(n, parent));
+        let previous = self.paragraph;
         if boundary {
             self.flush(heading);
+            self.paragraph = style;
         }
         if let Some(id) = attr(n, "id").or_else(|| n.attribute("name"))
             && id.len() <= 1024
@@ -368,19 +467,29 @@ impl Builder {
                 self.buffer.push('　');
             }
             for child in n.children() {
-                self.walk(child, base, heading || title, depth + 1)?;
+                self.walk(child, base, heading || title, depth + 1, style)?;
             }
         }
         if boundary {
             self.flush(heading || title);
+            self.paragraph = previous;
         }
         Ok(())
     }
 }
 impl Publication {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, styled: bool) -> Result<Self> {
         let file = File::open(path).map_err(|_| "无法读取 EPUB，请检查文件位置和权限。")?;
-        let mut archive = ZipArchive::new(file).map_err(|_| INVALID)?;
+        Self::load(ZipArchive::new(file).map_err(|_| INVALID)?, styled)
+    }
+    // Upgrade in place using the same open archive, without a second file handle.
+    pub fn with_styles(self) -> Result<Self> {
+        let archive = self.archive.into_inner();
+        drop(self.blocks);
+        drop(self.toc);
+        Self::load(archive, true)
+    }
+    fn load(mut archive: Archive, styled: bool) -> Result<Self> {
         if archive.len() > 100_000 {
             return Err(TOO_LARGE);
         }
@@ -446,7 +555,11 @@ impl Publication {
                 break;
             }
         }
-        let mut builder = Builder::default();
+        let mut sheets = Sheets::default();
+        let mut builder = Builder {
+            styles: styled.then(Styles::default),
+            ..Default::default()
+        };
         for (_, target, _) in &entries {
             builder.targets.insert(target.clone(), usize::MAX);
         }
@@ -464,6 +577,7 @@ impl Publication {
                     .is_some_and(|id| id.eq_ignore_ascii_case("cover"));
             builder.targets.insert(path.clone(), offset);
             builder.chapter = true;
+            builder.paragraph = 0;
             if kind.starts_with("image/") && *kind != "image/svg+xml" {
                 builder.push(path.clone(), false, true);
             } else {
@@ -483,7 +597,13 @@ impl Publication {
                 {
                     has_cover = true;
                 }
-                builder.walk(body, path, false, 0)?;
+                if let Some(styles) = &mut builder.styles {
+                    sheets.load(&mut archive, &document, path, styles);
+                    if let Some(html) = body.parent_element() {
+                        builder.paragraph = styles.child(html, 0);
+                    }
+                }
+                builder.walk(body, path, false, 0, builder.paragraph)?;
                 builder.flush(false);
                 if builder.loc > offset {
                     let title = document
@@ -508,6 +628,10 @@ impl Publication {
         if builder.blocks.is_empty() {
             return Err("EPUB 中没有可阅读的正文。");
         }
+        if let Some(styles) = &mut builder.styles {
+            // Only the computed styles need to live as long as the book.
+            styles.sheets.clear();
+        }
         let mut toc = vec![];
         for (name, target, level) in entries {
             if let Some(&loc) = builder
@@ -527,12 +651,44 @@ impl Publication {
                 builder.headings
             };
         }
+        if let Some(st) = &mut builder.styles {
+            st.sheets.clear();
+        }
         Ok(Self {
+            styles: builder.styles,
             archive: archive.into(),
             has_cover,
             blocks: builder.blocks,
             toc,
         })
+    }
+    // Read just the image header while paginating. Decode pixels on demand.
+    pub fn image_size(&self, index: usize) -> Option<(i32, i32)> {
+        let name = self.blocks.get(index)?.data.split('#').next()?;
+        let mut archive = self.archive.borrow_mut();
+        let file = archive.by_name(name).ok()?;
+        let mut header = Vec::new();
+        let mut stream = file.take(65536);
+        std::io::Read::by_ref(&mut stream)
+            .take(32)
+            .read_to_end(&mut header)
+            .ok()?;
+        let (w, h) = if header.starts_with(b"\x89PNG") && header.len() >= 24 {
+            (
+                u32::from_be_bytes(header[16..20].try_into().ok()?),
+                u32::from_be_bytes(header[20..24].try_into().ok()?),
+            )
+        } else if header.starts_with(&[255, 216]) {
+            stream.read_to_end(&mut header).ok()?;
+            let mut decoder =
+                zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(header.as_slice()));
+            decoder.decode_headers().ok()?;
+            let info = decoder.info()?;
+            (info.width as u32, info.height as u32)
+        } else {
+            return None;
+        };
+        (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w as i32, h as i32))
     }
     pub fn image(&self, index: usize) -> Option<Vec<u8>> {
         let name = self.blocks.get(index)?.data.split('#').next()?;
