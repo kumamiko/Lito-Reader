@@ -1,0 +1,1430 @@
+//! The OS owns the frame, file picker, IME, text rendering and event loop.
+//! When idle, both the UI and PDF worker block on messages.
+#![allow(unsafe_op_in_unsafe_fn)]
+use crate::{
+    app::{Action, App, COPIED, Panel, TITLE},
+    draw::{Align, Layout, colors},
+    history::{self, Config},
+    shortcuts, tooltip, ui,
+    view::{Box2, bx},
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::OsString,
+    mem::{size_of, zeroed},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    slice,
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                SetClipboardData,
+            },
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+        UI::{
+            Controls::{Dialogs::*, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER, WM_MOUSELEAVE},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::w,
+};
+
+const READY: u32 = WM_APP + 11;
+const PICK: u32 = WM_APP + 12;
+const FONTPICK: u32 = WM_APP + 13;
+const SAVE: usize = 1;
+const FLASH: usize = 2;
+const SELECT_SCROLL: usize = 3;
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+unsafe fn put_text(hwnd: HWND, text: &str) -> bool {
+    let units = wide(text);
+    let block = GlobalAlloc(GMEM_MOVEABLE, size_of_val(units.as_slice()));
+    if block.is_null() {
+        return false;
+    }
+    let data = GlobalLock(block).cast::<u16>();
+    if data.is_null() {
+        GlobalFree(block);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(units.as_ptr(), data, units.len());
+    GlobalUnlock(block);
+    let ok = if OpenClipboard(hwnd) != 0 {
+        let sent =
+            EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT as u32, block).is_null();
+        CloseClipboard();
+        sent
+    } else {
+        false
+    };
+    // Windows takes ownership only after SetClipboardData succeeds.
+    if !ok {
+        GlobalFree(block);
+    }
+    ok
+}
+fn rect(r: Box2) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+fn bounds(r: RECT) -> Box2 {
+    bx(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+fn rgb(c: u32) -> u32 {
+    (c & 0xff00) | ((c >> 16) & 255) | ((c & 255) << 16)
+}
+fn mouse(l: LPARAM) -> (i32, i32) {
+    (l as i16 as i32, (l >> 16) as i16 as i32)
+}
+fn down(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+fn font(size: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+unsafe fn choose(hwnd: HWND) -> Option<PathBuf> {
+    let mut file = vec![0u16; 32768];
+    let filter = wide(
+        "电子书 (*.pdf, *.epub)\0*.pdf;*.epub\0PDF 文档 (*.pdf)\0*.pdf\0EPUB 电子书 (*.epub)\0*.epub\0\0",
+    );
+    let mut f: OPENFILENAMEW = zeroed();
+    f.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    f.hwndOwner = hwnd;
+    f.lpstrTitle = w!("打开 PDF 或 EPUB");
+    f.lpstrFile = file.as_mut_ptr();
+    f.nMaxFile = file.len() as u32;
+    f.lpstrFilter = filter.as_ptr();
+    f.nFilterIndex = 1;
+    f.Flags = OFN_FILEMUSTEXIST
+        | OFN_EXPLORER
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_HIDEREADONLY
+        | OFN_DONTADDTORECENT;
+    if GetOpenFileNameW(&mut f) == 0 {
+        return None;
+    }
+    let n = file.iter().position(|c| *c == 0)?;
+    Some(OsString::from_wide(&file[..n]).into())
+}
+unsafe fn monitor(mon: HMONITOR) -> MONITORINFO {
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut info) == 0 {
+        info.rcWork = rect(bx(
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN).max(640),
+            GetSystemMetrics(SM_CYSCREEN).max(480),
+        ));
+        info.rcMonitor = info.rcWork;
+    }
+    info
+}
+pub(crate) struct Frame {
+    pub(crate) dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    pub(crate) ptr: *mut u8,
+    w: i32,
+    h: i32,
+}
+impl Frame {
+    pub(crate) unsafe fn new(hdc: HDC, w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 || w as i64 * h as i64 > 96_000_000 {
+            return None;
+        }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_null() {
+            return None;
+        }
+        let mut addr = null_mut();
+        let bmp = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &mut addr, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        SetBkMode(dc, TRANSPARENT as i32);
+        Some(Self {
+            dc,
+            bmp,
+            old,
+            ptr: addr.cast(),
+            w,
+            h,
+        })
+    }
+}
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+unsafe fn draw_labels(dc: HDC, fonts: &mut HashMap<(i32, bool), HFONT>, layout: &Layout) {
+    for l in &layout.labels {
+        let ft = *fonts
+            .entry((l.size, l.bold))
+            .or_insert_with(|| font(l.size, l.bold));
+        let old = SelectObject(dc, ft);
+        SetTextColor(dc, rgb(l.color));
+        let align = match l.align {
+            Align::Left => DT_LEFT,
+            Align::Center => DT_CENTER,
+            Align::Right => DT_RIGHT,
+        };
+        let t = wide(&l.text);
+        DrawTextW(
+            dc,
+            t.as_ptr(),
+            (t.len() - 1) as i32,
+            &mut rect(l.rect),
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
+        );
+        SelectObject(dc, old);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Pan(i32, i32, i32, i64),
+    Text,
+    Thumb(i32),
+    Progress,
+    Home,
+    Toc,
+}
+struct Host {
+    hwnd: HWND,
+    icons: [HICON; 2],
+    icon_dpi: u32,
+    a: App,
+    frame: Option<Frame>,
+    layout: Layout,
+    fonts: HashMap<(i32, bool), HFONT>,
+    cfg_path: PathBuf,
+    cfg: Config,
+    saved: Config,
+    placement: WINDOWPLACEMENT,
+    edit: HWND,
+    edit_mode: Panel,
+    drag: Option<Drag>,
+    copy_sequence: u32,
+    pressed: Action,
+    tracking: bool,
+    pending_tip: Option<tooltip::Target>,
+    tip: Option<tooltip::Target>,
+    caption: String,
+    need_redraw: bool,
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.frame = None;
+        for &icon in &self.icons {
+            if !icon.is_null() {
+                unsafe {
+                    DestroyIcon(icon);
+                }
+            }
+        }
+        for f in self.fonts.values() {
+            unsafe {
+                DeleteObject(*f);
+            }
+        }
+    }
+}
+impl Host {
+    // Load the right resource for each monitor instead of stretching a shared handle.
+    unsafe fn update_icons(&mut self, dpi: u32) {
+        if self.icon_dpi == dpi {
+            return;
+        }
+        self.icon_dpi = dpi;
+        let inst = GetModuleHandleW(null());
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let px = GetSystemMetricsForDpi(metric, dpi);
+            let icon = LoadImageW(inst, 1usize as _, IMAGE_ICON, px, px, 0);
+            if !icon.is_null() {
+                SendMessageW(self.hwnd, WM_SETICON, kind as usize, icon as isize);
+                let old = std::mem::replace(&mut self.icons[kind as usize], icon);
+                if !old.is_null() {
+                    DestroyIcon(old);
+                }
+            }
+        }
+    }
+    unsafe fn resize(&mut self) {
+        self.dismiss_tip();
+        let mut r = zeroed();
+        GetClientRect(self.hwnd, &mut r);
+        let (w, h) = (r.right, r.bottom);
+        if w <= 0 || h <= 0 || IsIconic(self.hwnd) != 0 {
+            self.frame = None;
+            return;
+        }
+        let dpi = GetDpiForWindow(self.hwnd).max(96);
+        self.update_icons(dpi);
+        let old = self.a.book.as_ref().map(|b| b.view.position());
+        self.a.resize(w, h, dpi as f64 / 96.);
+        if old != self.a.book.as_ref().map(|b| b.view.position()) {
+            self.a.dirty = true;
+            SetTimer(self.hwnd, SAVE, 2600, None);
+        }
+        if !self.edit.is_null() {
+            self.place_edit()
+        }
+        self.redraw()
+    }
+    unsafe fn remember(&mut self) {
+        if self.a.full || IsIconic(self.hwnd) != 0 {
+            return;
+        }
+        self.cfg.maximized = IsZoomed(self.hwnd) != 0;
+        if !self.cfg.maximized {
+            let mut r = zeroed();
+            if GetWindowRect(self.hwnd, &mut r) != 0
+                && r.right - r.left > 100
+                && r.bottom - r.top > 100
+            {
+                self.cfg.x = r.left;
+                self.cfg.y = r.top;
+                self.cfg.width = r.right - r.left;
+                self.cfg.height = r.bottom - r.top;
+                self.cfg.dpi = GetDpiForWindow(self.hwnd).max(96)
+            }
+        }
+    }
+    unsafe fn save_config(&mut self) {
+        self.remember();
+        self.cfg.dark = self.a.dark;
+        self.cfg.epub_font = self.a.epub_font.clone();
+        if self.cfg != self.saved || !self.cfg_path.exists() {
+            if self.cfg.write(&self.cfg_path).is_ok() {
+                self.saved = self.cfg.clone()
+            } else {
+                self.a.notice = "窗口配置未保存，请检查 config.json 和目录写入权限。".into();
+            }
+        }
+    }
+    unsafe fn save(&mut self) {
+        self.a.save();
+        self.save_config();
+    }
+    unsafe fn theme(&mut self) {
+        let v = self.a.dark as u32;
+        DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&v as *const u32).cast(),
+            4,
+        );
+        let bg = rgb(colors(self.a.dark).surface);
+        DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_CAPTION_COLOR as u32,
+            (&bg as *const u32).cast(),
+            4,
+        );
+    }
+    unsafe fn redraw(&mut self) {
+        self.need_redraw = true;
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn refresh(&mut self, reset_delay: bool) {
+        if let Some(result) = self
+            .a
+            .book
+            .as_mut()
+            .and_then(|b| b.selection.as_mut())
+            .and_then(|s| s.take_copy())
+        {
+            // A cross-page copy can finish later. Preserve clipboard changes
+            // made elsewhere in the meantime.
+            self.a.notice = match result {
+                Err(msg) => msg,
+                Ok(_)
+                    if GetForegroundWindow() != self.hwnd
+                        || self.copy_sequence != GetClipboardSequenceNumber() =>
+                {
+                    "窗口或剪贴板已切换，请重新复制。"
+                }
+                Ok(text) if put_text(self.hwnd, &text) => COPIED,
+                Ok(_) => "无法写入剪贴板，请重试。",
+            }
+            .to_owned();
+        }
+        let caption = self.a.book.as_ref().map_or_else(
+            || TITLE.into(),
+            |b| format!("{}  —  {TITLE}", history::name(&b.path)),
+        );
+        if self.caption != caption {
+            SetWindowTextW(self.hwnd, wide(&caption).as_ptr());
+            self.caption = caption
+        }
+        if self.edit_mode != self.a.panel {
+            self.sync_edit()
+        }
+        if reset_delay
+            && (self.a.dirty
+                || self.a.dark != self.saved.dark
+                || self.a.epub_font != self.saved.epub_font)
+        {
+            SetTimer(self.hwnd, SAVE, 2600, None);
+        }
+        if !self.a.notice.is_empty() {
+            SetTimer(
+                self.hwnd,
+                FLASH,
+                if self.a.notice == COPIED { 1400 } else { 5200 },
+                None,
+            );
+        }
+        self.redraw();
+    }
+    unsafe fn paint(&mut self) {
+        let mut ps = zeroed();
+        let hd = BeginPaint(self.hwnd, &mut ps);
+        let (w, h) = (self.a.w, self.a.h);
+        if self.frame.as_ref().is_none_or(|f| f.w != w || f.h != h) {
+            self.frame = None;
+            self.frame = Frame::new(hd, w, h);
+            self.need_redraw = true;
+        }
+        if let Some(f) = self.frame.as_mut() {
+            if self.need_redraw {
+                GdiFlush();
+                // The previous GDI commands have completed; this buffer is
+                // exclusively borrowed until the scene has finished painting.
+                let pixels = slice::from_raw_parts_mut(f.ptr, w as usize * h as usize * 4);
+                self.layout = ui::render(&self.a, pixels);
+                draw_labels(f.dc, &mut self.fonts, &self.layout);
+                if let Some(t) = self.tip
+                    && let Some(hint) = t.current(&self.a, &self.layout)
+                {
+                    let size = self.a.d(tooltip::FONT_SIZE);
+                    let ft = *self
+                        .fonts
+                        .entry((size, false))
+                        .or_insert_with(|| font(size, false));
+                    let old = SelectObject(f.dc, ft);
+                    GdiFlush();
+                    let pixels = slice::from_raw_parts_mut(f.ptr, w as usize * h as usize * 4);
+                    let overlay = tooltip::overlay(&self.a, pixels, t.rect, hint, |text| {
+                        let utf16 = wide(text);
+                        let mut measured: SIZE = zeroed();
+                        if GetTextExtentPoint32W(
+                            f.dc,
+                            utf16.as_ptr(),
+                            (utf16.len() - 1) as i32,
+                            &mut measured,
+                        ) != 0
+                        {
+                            measured.cx
+                        } else {
+                            size * text.chars().count() as i32
+                        }
+                    });
+                    SelectObject(f.dc, old);
+                    draw_labels(f.dc, &mut self.fonts, &overlay);
+                }
+                self.need_redraw = false;
+            }
+            let rr = bounds(ps.rcPaint);
+            BitBlt(hd, rr.x, rr.y, rr.w, rr.h, f.dc, rr.x, rr.y, SRCCOPY);
+        }
+        EndPaint(self.hwnd, &ps);
+    }
+    unsafe fn start(&mut self, path: PathBuf, pass: String) {
+        let handle = self.hwnd as usize;
+        self.a.open(path, pass, move || {
+            PostMessageW(handle as HWND, READY, 0, 0);
+        });
+        self.refresh(true)
+    }
+    unsafe fn place_edit(&mut self) {
+        if self.edit.is_null() {
+            return;
+        }
+        let r = ui::edit_box(&self.a);
+        let height = self.a.d(16);
+        let ft = *self
+            .fonts
+            .entry((height, false))
+            .or_insert_with(|| font(height, false));
+        SendMessageW(self.edit, WM_SETFONT, ft as usize, 0);
+        SetWindowPos(
+            self.edit,
+            null_mut(),
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    unsafe fn sync_edit(&mut self) {
+        if !self.edit.is_null() {
+            let edit = std::mem::replace(&mut self.edit, null_mut());
+            SetFocus(self.hwnd);
+            DestroyWindow(edit);
+        }
+        self.edit_mode = self.a.panel;
+        if !self.edit_mode.edit() {
+            return;
+        }
+        let mut flags = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
+        if self.edit_mode == Panel::Password {
+            flags |= ES_PASSWORD as u32
+        }
+        if self.edit_mode == Panel::Page {
+            flags |= ES_NUMBER as u32
+        }
+        let value = match self.edit_mode {
+            Panel::Filter => self.a.query.clone(),
+            Panel::Search => self
+                .a
+                .book
+                .as_ref()
+                .map(|b| b.needle.clone())
+                .unwrap_or_default(),
+            Panel::Page => self
+                .a
+                .book
+                .as_ref()
+                .map(|b| (b.view.current() + 1).to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.edit = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            wide(&value).as_ptr(),
+            flags,
+            0,
+            0,
+            1,
+            1,
+            self.hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if self.edit.is_null() {
+            return;
+        }
+        SendMessageW(
+            self.edit,
+            EM_SETLIMITTEXT,
+            if self.edit_mode == Panel::Page {
+                8
+            } else {
+                256
+            },
+            0,
+        );
+        self.place_edit();
+        SetFocus(self.edit);
+        SendMessageW(self.edit, EM_SETSEL, 0, -1);
+    }
+    unsafe fn submit(&mut self, back: bool) {
+        if self.edit.is_null() {
+            return;
+        }
+        let mut s = [0u16; 258];
+        let n = GetWindowTextW(self.edit, s.as_mut_ptr(), s.len() as i32);
+        let text = String::from_utf16_lossy(&s[..n as usize]);
+        match self.a.panel {
+            Panel::Filter => {
+                self.a.set_query(text);
+                self.a.panel(Panel::None);
+            }
+            Panel::Search => self.a.search(text, back),
+            Panel::Page => {
+                let count = self.a.book.as_ref().map_or(0, |b| b.view.pages.len());
+                if let Ok(i) = text.trim().parse::<usize>()
+                    && (1..=count).contains(&i)
+                {
+                    self.a.panel(Panel::None);
+                    self.a.act(Action::Jump(i - 1));
+                } else {
+                    self.a.notice = format!("请输入 1 到 {count} 之间的页码。");
+                    SendMessageW(self.edit, EM_SETSEL, 0, -1);
+                }
+            }
+            Panel::Password => {
+                if let Some(path) = self.a.locked.clone() {
+                    self.start(path, text);
+                }
+            }
+            _ => (),
+        }
+    }
+    unsafe fn fullscreen(&mut self) {
+        let h = self.hwnd;
+        if !self.a.full {
+            self.remember();
+            self.placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(h, &mut self.placement);
+            self.a.set_fullscreen(true);
+            let r = bounds(monitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)).rcMonitor);
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            SetWindowLongPtrW(
+                h,
+                GWL_STYLE,
+                ((style & !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP) as isize,
+            );
+            SetWindowPos(
+                h,
+                HWND_TOP,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        } else {
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            SetWindowLongPtrW(
+                h,
+                GWL_STYLE,
+                ((style & !WS_POPUP) | WS_OVERLAPPEDWINDOW) as isize,
+            );
+            SetWindowPlacement(h, &self.placement);
+            SetWindowPos(
+                h,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            self.a.set_fullscreen(false);
+        }
+        self.resize()
+    }
+    unsafe fn execute(&mut self, act: Action) {
+        use Action::*;
+        if matches!(act, History) && self.a.full {
+            self.fullscreen()
+        }
+        match act {
+            TextMode => {
+                if self.drag.is_some() || self.a.panel == Panel::Password {
+                    return;
+                }
+                SetFocus(self.hwnd);
+                self.a.act(act);
+                self.update_cursor();
+            }
+            Font if self.a.is_epub() => {
+                PostMessageW(self.hwnd, FONTPICK, 0, 0);
+                return;
+            }
+            Open => {
+                PostMessageW(self.hwnd, PICK, 0, 0);
+                return;
+            }
+            Book(i) => {
+                if let Some(e) = self.a.lib.data.recent.get(i) {
+                    self.start(e.path.clone(), String::new())
+                }
+            }
+            Full => {
+                if self.a.book.is_some() {
+                    self.fullscreen()
+                }
+            }
+            Submit | Backward => self.submit(act == Backward),
+            Theme => {
+                self.a.act(act);
+                self.theme()
+            }
+            Sidebar => {
+                self.a.act(act);
+                // Ctrl+B can reveal the toolbar while the find box is open.
+                self.place_edit()
+            }
+            Go | Find => {
+                self.a.act(act);
+                if self.a.panel == self.edit_mode && !self.edit.is_null() {
+                    SetFocus(self.edit);
+                    SendMessageW(self.edit, EM_SETSEL, 0, -1);
+                }
+            }
+            _ => self.a.act(act),
+        }
+        self.refresh(true);
+    }
+    unsafe fn key(&mut self, msg: &MSG, editing: bool) -> bool {
+        self.dismiss_tip();
+        use Action::*;
+        let key = msg.wParam as u16;
+        let ctrl = down(VK_CONTROL);
+        let shift = down(VK_SHIFT);
+        if let Some(action) =
+            shortcuts::toggle(msg.message, key, msg.lParam, ctrl, shift, self.a.panel)
+        {
+            if action != None {
+                self.execute(action);
+            }
+            return true;
+        }
+        // Leave unrelated system keys (including Alt+F4) to Windows.
+        if msg.message == WM_SYSKEYDOWN {
+            return false;
+        }
+        if matches!(self.a.panel, Panel::Help | Panel::Clear) {
+            if key == VK_ESCAPE {
+                self.execute(Cancel)
+            }
+            return true;
+        }
+        if key == VK_ESCAPE {
+            if self.a.panel != Panel::None || self.a.opening.is_some() {
+                self.execute(Cancel)
+            } else if self.a.book.is_none() && self.a.filtering() {
+                self.execute(ResetFilter)
+            } else if let Some(s) = self.a.book.as_mut().and_then(|b| b.selection.as_mut()) {
+                if s.has_range() {
+                    s.clear();
+                    self.a.notice.clear();
+                    self.redraw();
+                } else {
+                    self.execute(TextMode)
+                }
+            } else if self.a.full {
+                self.execute(Full)
+            } else if self.a.controls_hidden {
+                self.execute(ToggleControls)
+            } else if self.a.sidebar {
+                self.execute(Sidebar)
+            } else {
+                self.a.notice.clear();
+                self.redraw()
+            }
+            return true;
+        }
+        if key == VK_RETURN && self.a.panel.edit() {
+            self.execute(if shift { Backward } else { Submit });
+            return true;
+        }
+        if editing && ctrl && key == VK_A {
+            SendMessageW(self.edit, EM_SETSEL, 0, -1);
+            return true;
+        }
+        let global = match (ctrl, key) {
+            (true, VK_O) => Open,
+            (true, VK_H | VK_W) => History,
+            (true, VK_D) => Theme,
+            (true, VK_F) => Find,
+            (true, VK_G) => Go,
+            (true, VK_B) => Sidebar,
+            (false, VK_F3) => {
+                if self.a.panel == Panel::Search {
+                    if shift { Backward } else { Submit }
+                } else {
+                    Find
+                }
+            }
+            _ => None,
+        };
+        if global != None {
+            self.execute(global);
+            return true;
+        }
+        if editing {
+            return false;
+        }
+        if self.a.book.is_none() {
+            match key {
+                VK_RETURN => {
+                    if let Some(&i) = self.a.recent_indices().first() {
+                        self.execute(Book(i))
+                    } else if !self.a.filtering() {
+                        self.execute(Open)
+                    }
+                }
+                VK_HOME => {
+                    self.a.home_y = 0;
+                    self.redraw()
+                }
+                VK_END => {
+                    self.a.home_y = self.a.scroll_max();
+                    self.redraw()
+                }
+                VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR => {
+                    let p = if matches!(key, VK_UP | VK_PRIOR) {
+                        -1
+                    } else {
+                        1
+                    };
+                    let amt = if matches!(key, VK_UP | VK_DOWN) {
+                        self.a.d(75)
+                    } else {
+                        (self.a.h - self.a.d(156)).max(50)
+                    };
+                    self.a.home_y = (self.a.home_y + p * amt).clamp(0, self.a.scroll_max());
+                    self.redraw();
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        let act = match key {
+            VK_F if !ctrl && !shift && self.a.is_epub() && self.a.panel != Panel::Password => {
+                if msg.lParam & shortcuts::WAS_DOWN != 0 {
+                    return true;
+                }
+                Font
+            }
+            VK_V if !ctrl && !shift && self.a.panel != Panel::Password => {
+                if msg.lParam & shortcuts::WAS_DOWN != 0 {
+                    return true;
+                }
+                TextMode
+            }
+            VK_C if ctrl && !shift && self.a.panel != Panel::Password => {
+                if let Some(b) = &mut self.a.book
+                    && b.selection.is_some()
+                {
+                    if msg.lParam & shortcuts::WAS_DOWN == 0 {
+                        self.copy_sequence = GetClipboardSequenceNumber();
+                        b.copy_selection();
+                        self.refresh(false);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            VK_TAB if !ctrl && !shift && self.a.panel != Panel::Password => {
+                if msg.lParam & shortcuts::WAS_DOWN != 0 || self.drag.is_some() {
+                    return true;
+                }
+                ToggleControls
+            }
+            VK_OEM_PLUS | VK_ADD => Plus,
+            VK_OEM_MINUS | VK_SUBTRACT => Minus,
+            VK_0 | VK_NUMPAD0 if ctrl => FitPage,
+            VK_1 | VK_NUMPAD1 if ctrl => Actual,
+            VK_2 | VK_NUMPAD2 if ctrl => FitWidth,
+            VK_R if !ctrl => Rotate,
+            VK_LEFT => Prev,
+            VK_RIGHT => Next,
+            VK_HOME => Jump(0),
+            VK_END => {
+                self.a.change(|v| v.scroll(v.max_y, 0));
+                self.refresh(true);
+                return true;
+            }
+            VK_PRIOR | VK_NEXT | VK_SPACE | VK_UP | VK_DOWN => {
+                let dir = if matches!(key, VK_PRIOR | VK_UP) || key == VK_SPACE && shift {
+                    -1
+                } else {
+                    1
+                };
+                let short = !self.a.is_epub() && matches!(key, VK_UP | VK_DOWN);
+                self.a.change(|v| {
+                    if v.zoom == history::Zoom::Page && !short {
+                        v.go((v.current() as i64 + dir).max(0) as usize)
+                    } else {
+                        let step = if short {
+                            (48. * v.dpi) as i64
+                        } else {
+                            (v.area.h as f64 * 0.92) as i64
+                        };
+                        v.scroll(v.y + dir * step, v.pan)
+                    }
+                });
+                self.refresh(true);
+                return true;
+            }
+            _ => return false,
+        };
+        self.execute(act);
+        true
+    }
+    unsafe fn drag(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.drag else { return };
+        match drag {
+            Drag::Text => {
+                if let Some(b) = self.a.book.as_mut()
+                    && b.selection.is_some()
+                {
+                    b.select_at(x, y, false);
+                    let area = b.view.area;
+                    if y < area.y || y >= area.bottom() {
+                        SetTimer(self.hwnd, SELECT_SCROLL, 32, None);
+                    } else {
+                        KillTimer(self.hwnd, SELECT_SCROLL);
+                    }
+                    self.redraw();
+                }
+                return;
+            }
+            Drag::Pan(sx, sy, px, py) => self
+                .a
+                .change(|v| v.scroll(py + i64::from(sy - y), px + sx - x)),
+            Drag::Thumb(offset) => {
+                let rail = self.layout.rect(Action::Track);
+                let thumb = self.layout.rect(Action::Thumb);
+                let f =
+                    ((y - rail.y - offset) as f64 / (rail.h - thumb.h).max(1) as f64).clamp(0., 1.);
+                let epub = self.a.is_epub();
+                self.a.change(|v| {
+                    if epub {
+                        v.go((f * (v.pages.len() - 1) as f64).round() as usize)
+                    } else {
+                        v.scroll((v.max_y as f64 * f).round() as i64, v.pan)
+                    }
+                });
+            }
+            Drag::Progress => {
+                let r = self.layout.rect(Action::Progress);
+                let f = ((x - r.x) as f64 / r.w.max(1) as f64).clamp(0., 1.);
+                let epub = self.a.is_epub();
+                self.a.change(|v| {
+                    if epub {
+                        v.go((v.pages.len() as f64 * f) as usize);
+                    } else if f >= 1. {
+                        v.scroll(v.max_y, v.pan)
+                    } else {
+                        let p = f * v.pages.len() as f64;
+                        let i = p as usize;
+                        v.go(i);
+                        v.scroll(v.y + (v.pages[i].h as f64 * p.fract()) as i64, 0)
+                    }
+                })
+            }
+            Drag::Home | Drag::Toc => {
+                let toc = matches!(drag, Drag::Toc);
+                let rail = self.layout.rect(if toc {
+                    Action::TocTrack
+                } else {
+                    Action::HomeTrack
+                });
+                let f = ((y - rail.y) as f64 / rail.h.max(1) as f64).clamp(0., 1.);
+                if toc {
+                    self.a.toc_y = (self.a.toc_max() as f64 * f) as i32
+                } else {
+                    self.a.home_y = (self.a.scroll_max() as f64 * f) as i32
+                }
+            }
+        }
+        self.refresh(true)
+    }
+    unsafe fn press(&mut self, x: i32, y: i32) {
+        let action = self.layout.at(x, y);
+        self.pressed = action;
+        if self.a.panel == Panel::Search && matches!(action, Action::Canvas | Action::Select(_)) {
+            SetFocus(self.hwnd);
+        }
+        self.drag = match action {
+            Action::Canvas
+                if self.a.book.as_ref().is_some_and(|b| b.selection.is_some())
+                    && self.a.panel != Panel::Password =>
+            {
+                SetFocus(self.hwnd);
+                self.a.notice.clear();
+                self.a.book.as_mut().unwrap().select_at(x, y, true);
+                Some(Drag::Text)
+            }
+            Action::Canvas => self
+                .a
+                .book
+                .as_ref()
+                .map(|b| Drag::Pan(x, y, b.view.pan, b.view.y)),
+            Action::Thumb => Some(Drag::Thumb(y - self.layout.rect(Action::Thumb).y)),
+            Action::Track => Some(Drag::Thumb(self.layout.rect(Action::Thumb).h / 2)),
+            Action::Progress => Some(Drag::Progress),
+            Action::HomeTrack => Some(Drag::Home),
+            Action::TocTrack => Some(Drag::Toc),
+            _ => None,
+        };
+        SetCapture(self.hwnd);
+        if self.drag.is_some() {
+            self.drag(x, y)
+        }
+    }
+    // Use Windows' one-shot hover notification only on controls that have a hint.
+    // The document area and a stationary pointer never start a refresh loop.
+    unsafe fn track(&self, flags: TRACKMOUSEEVENT_FLAGS) -> bool {
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: flags,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 450,
+        };
+        TrackMouseEvent(&mut event) != 0
+    }
+    unsafe fn dismiss_tip(&mut self) {
+        if self.pending_tip.take().is_some() {
+            self.track(TME_CANCEL | TME_HOVER);
+        }
+        if self.tip.take().is_some() {
+            self.redraw();
+        }
+    }
+    unsafe fn motion(&mut self, x: i32, y: i32) {
+        if self.drag.is_some() {
+            self.drag(x, y);
+            return;
+        }
+        let a = self.layout.at(x, y);
+        if self.a.hover != a {
+            self.a.hover = a;
+            self.redraw()
+        }
+        if !self.tracking {
+            self.tracking = self.track(TME_LEAVE);
+        }
+        let target = tooltip::Target::at(&self.a, &self.layout, x, y);
+        if target != self.tip.or(self.pending_tip) {
+            self.dismiss_tip();
+            if target.is_some()
+                && self.tracking
+                && self.pressed == Action::None
+                && GetCapture() != self.hwnd
+                && GetForegroundWindow() == self.hwnd
+                && self.track(TME_HOVER)
+            {
+                self.pending_tip = target;
+            }
+        }
+    }
+    unsafe fn update_cursor(&self) {
+        let mut pt: POINT = zeroed();
+        if GetCursorPos(&mut pt) == 0 || WindowFromPoint(pt) != self.hwnd {
+            return;
+        }
+        ScreenToClient(self.hwnd, &mut pt);
+        let id = match self.layout.at(pt.x, pt.y) {
+            Action::Canvas
+                if self.a.book.as_ref().is_some_and(|b| b.selection.is_some())
+                    && self.a.panel != Panel::Password =>
+            {
+                IDC_IBEAM
+            }
+            Action::None | Action::Canvas | Action::Thumb | Action::Track => IDC_ARROW,
+            _ => IDC_HAND,
+        };
+        SetCursor(LoadCursorW(null_mut(), id));
+    }
+    unsafe fn message(&mut self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        let hwnd = self.hwnd;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_NCLBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | WM_MOUSELEAVE
+                | WM_CAPTURECHANGED
+                | WM_CANCELMODE
+                | WM_DROPFILES
+                | WM_KILLFOCUS
+                | WM_ACTIVATE
+                | WM_ENTERSIZEMOVE
+                | WM_CLOSE
+        ) {
+            self.dismiss_tip();
+        }
+        match msg {
+            WM_COMMAND
+                if (w >> 16) as u32 == EN_CHANGE
+                    && l as HWND == self.edit
+                    && self.edit_mode == Panel::Filter =>
+            {
+                let mut buf = [0; 258];
+                let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32);
+                self.a
+                    .set_query(String::from_utf16_lossy(&buf[..n as usize]));
+                self.redraw()
+            }
+            WM_PAINT => self.paint(),
+            WM_ERASEBKGND => return Some(1),
+            WM_SIZE => {
+                self.resize();
+                self.remember()
+            }
+            WM_EXITSIZEMOVE => {
+                self.save_config();
+                self.redraw()
+            }
+            WM_QUERYENDSESSION => {
+                self.save();
+                return Some(1);
+            }
+            WM_CLOSE => {
+                self.save();
+                return None;
+            }
+            WM_DROPFILES => {
+                let h = w as HDROP;
+                let n = DragQueryFileW(h, 0, null_mut(), 0);
+                let mut buf = vec![0u16; (n + 1) as usize];
+                let len = DragQueryFileW(h, 0, buf.as_mut_ptr(), n + 1);
+                DragFinish(h);
+                if len != 0 {
+                    self.start(
+                        OsString::from_wide(&buf[..len as usize]).into(),
+                        String::new(),
+                    )
+                }
+            }
+            READY => {
+                let was_opening = self.a.opening.is_some();
+                self.a.poll();
+                self.refresh(was_opening || self.a.dirty)
+            }
+            WM_TIMER if w == SAVE => {
+                KillTimer(hwnd, SAVE);
+                self.save();
+                self.redraw()
+            }
+            WM_TIMER if w == FLASH => {
+                KillTimer(hwnd, FLASH);
+                self.a.notice.clear();
+                self.redraw()
+            }
+            WM_TIMER if w == SELECT_SCROLL => {
+                let mut pt = zeroed();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let area = self.a.area();
+                let extra = pt.y - pt.y.clamp(area.y, area.bottom() - 1);
+                if extra == 0
+                    || !matches!(self.drag, Some(Drag::Text))
+                    || self.a.book.as_ref().is_none_or(|b| {
+                        b.selection.is_none()
+                            || (extra < 0 && b.view.y == 0)
+                            || (extra > 0 && b.view.y == b.view.max_y)
+                    })
+                {
+                    KillTimer(hwnd, SELECT_SCROLL);
+                } else {
+                    let dy = extra.signum() * (self.a.d(6) + extra.abs().min(self.a.d(54)));
+                    self.a.change(|v| v.scroll(v.y + i64::from(dy), v.pan));
+                    if let Some(b) = &mut self.a.book {
+                        b.select_at(pt.x, pt.y, false);
+                    }
+                    self.refresh(true);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = mouse(l);
+                self.press(x, y)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = mouse(l);
+                if matches!(self.drag, Some(Drag::Text)) {
+                    KillTimer(hwnd, SELECT_SCROLL);
+                    if let Some(b) = &mut self.a.book {
+                        b.select_at(x, y, false);
+                    }
+                    self.redraw();
+                }
+                let act = self.pressed;
+                let click =
+                    self.drag.is_none() && act != Action::None && act == self.layout.at(x, y);
+                self.drag = None;
+                self.pressed = Action::None;
+                ReleaseCapture();
+                if click {
+                    self.execute(act)
+                }
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                KillTimer(hwnd, SELECT_SCROLL);
+                self.drag = None;
+                self.pressed = Action::None
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse(l);
+                self.motion(x, y)
+            }
+            WM_MOUSEHOVER => {
+                let (x, y) = mouse(l);
+                if let Some(t) = self.pending_tip.take()
+                    && self.drag.is_none()
+                    && self.pressed == Action::None
+                    && GetForegroundWindow() == hwnd
+                    && Some(t) == tooltip::Target::at(&self.a, &self.layout, x, y)
+                    && self.a.hover == t.action
+                {
+                    self.tip = Some(t);
+                    self.redraw();
+                }
+            }
+            WM_MOUSELEAVE => {
+                self.a.hover = Action::None;
+                self.tracking = false;
+                self.redraw()
+            }
+            WM_SETCURSOR if (l & 0xffff) == HTCLIENT as isize => {
+                self.update_cursor();
+                return Some(1);
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if !matches!(self.a.panel, Panel::Help | Panel::Clear | Panel::Password) {
+                    let (x, y) = mouse(l);
+                    let mut pt = POINT { x, y };
+                    ScreenToClient(hwnd, &mut pt);
+                    let tilt = msg == WM_MOUSEHWHEEL;
+                    let notches = ((w >> 16) as i16 as f64) / 120.;
+                    self.a.wheel(
+                        pt.x,
+                        pt.y,
+                        notches * if tilt { 3. } else { -3. },
+                        tilt || w & 4 != 0,
+                        w & 8 != 0,
+                    );
+                    if matches!(self.drag, Some(Drag::Text))
+                        && let Some(b) = &mut self.a.book
+                    {
+                        b.select_at(pt.x, pt.y, false);
+                    }
+                    if self.a.hover != Action::Canvas {
+                        self.a.hover = Action::None;
+                    }
+                    self.refresh(true);
+                }
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+thread_local! {static HOST:RefCell<Option<Host>>=const{RefCell::new(None)};}
+fn with_host<T>(f: impl FnOnce(&mut Host) -> T) -> Option<T> {
+    HOST.with(|h| h.try_borrow_mut().ok()?.as_mut().map(f))
+}
+unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_GETMINMAXINFO => {
+            let size = GetDpiForWindow(hwnd).max(96) as i32;
+            let info = &mut *(l as *mut MINMAXINFO);
+            info.ptMinTrackSize.x = 540 * size / 96;
+            info.ptMinTrackSize.y = 390 * size / 96;
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let r = bounds(*(l as *const RECT));
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            with_host(|h| h.resize());
+            return 0;
+        }
+        // File dialogs pump a nested message loop. Enter it without a mutable
+        // host borrow so painting, timers and PDF callbacks remain available.
+        FONTPICK => {
+            if let Some(font) = with_host(|h| h.a.epub_font.clone())
+                && let Some(font) = crate::font_dialog::choose(hwnd, font)
+            {
+                with_host(|h| {
+                    h.a.set_font(font);
+                    h.refresh(true);
+                });
+            }
+            return 0;
+        }
+        PICK => {
+            if let Some(path) = choose(hwnd) {
+                with_host(|h| h.start(path, String::new()));
+            }
+            return 0;
+        }
+        _ => (),
+    }
+    if let Some(Some(r)) = with_host(|h| h.message(msg, w, l)) {
+        return r;
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+pub fn run() {
+    unsafe {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => return,
+        };
+        let dir = exe.parent().unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut cfg = Config::read(&cfg_path);
+        let saved = cfg.clone();
+        let rc = if cfg.width > 0 {
+            rect(bx(
+                cfg.x.clamp(-200000, 200000),
+                cfg.y.clamp(-200000, 200000),
+                cfg.width.clamp(200, 32000),
+                cfg.height.clamp(200, 32000),
+            ))
+        } else {
+            rect(bx(0, 0, 1, 1))
+        };
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let work = bounds(monitor(mon).rcWork);
+        let mut dpi = 96;
+        let mut yd = 96;
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut yd);
+        let start = cfg.place(work, dpi.max(96));
+        cfg.x = start.x;
+        cfg.y = start.y;
+        cfg.width = start.w;
+        cfg.height = start.h;
+        cfg.dpi = dpi.max(96);
+        let inst = GetModuleHandleW(null());
+        let class = w!("LitoReader.Window.1");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window),
+            hInstance: inst,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: LoadIconW(inst, 1usize as _),
+            lpszClassName: class,
+            ..zeroed()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            class,
+            wide(TITLE).as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            start.x,
+            start.y,
+            start.w,
+            start.h,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut app = App::new(dir.join("history.json"), cfg.dark);
+        app.epub_font = cfg.epub_font.clone().checked();
+        let mut state = Host {
+            hwnd,
+            icons: [null_mut(); 2],
+            icon_dpi: 0,
+            a: app,
+            frame: None,
+            layout: Layout::default(),
+            fonts: HashMap::new(),
+            cfg_path,
+            cfg: cfg.clone(),
+            saved,
+            placement: zeroed(),
+            edit: null_mut(),
+            edit_mode: Panel::None,
+            drag: None,
+            copy_sequence: 0,
+            pressed: Action::None,
+            tracking: false,
+            pending_tip: None,
+            tip: None,
+            caption: TITLE.into(),
+            need_redraw: true,
+        };
+        state.update_icons(GetDpiForWindow(hwnd).max(96));
+        HOST.with(|h| *h.borrow_mut() = Some(state));
+        with_host(|h| h.theme());
+        DragAcceptFiles(hwnd, 1);
+        ShowWindow(
+            hwnd,
+            if cfg.maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            },
+        );
+        with_host(|h| {
+            h.resize();
+            if let Some(path) = std::env::args_os().nth(1) {
+                h.start(path.into(), String::new());
+            }
+        });
+        UpdateWindow(hwnd);
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && with_host(|h| {
+                    let edit = msg.hwnd == h.edit && !h.edit.is_null();
+                    (edit || msg.hwnd == h.hwnd) && h.key(&msg, edit)
+                })
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        HOST.with(|h| {
+            h.borrow_mut().take();
+        });
+    }
+}

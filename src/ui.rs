@@ -1,0 +1,1020 @@
+use crate::{
+    app::{Action, App, Book as Document, Filter, Panel, TITLE},
+    draw::{Align::*, Layout, PaintUi},
+    history::{self, Zoom},
+    view::{Box2, bx},
+};
+use Action::*;
+pub fn render(app: &App, buf: &mut [u8]) -> Layout {
+    let mut p = PaintUi::new(app, buf);
+    let c = p.palette;
+    let d = |n| app.d(n);
+    p.rect(
+        bx(0, 0, app.w, app.h),
+        if app.book.is_some() { c.paper } else { c.bg },
+    );
+    if matches!(app.panel, Panel::Clear | Panel::Help) {
+        modal(&mut p);
+        return p.layout;
+    }
+    if let Some(book) = &app.book {
+        reader(&mut p, book)
+    } else {
+        home(&mut p)
+    }
+    if app.panel.edit() && app.panel != Panel::Filter {
+        edit(&mut p)
+    }
+    let status = app.status();
+    let message = if app.write_error {
+        "历史记录未保存，请检查程序目录的写入权限及 history.json。".to_string()
+    } else if let Some(op) = &app.opening {
+        format!("正在打开  {} …", history::name(&op.path))
+    } else if !app.notice.is_empty() {
+        app.notice.clone()
+    } else if app.book.as_ref().is_some_and(|b| b.finding) {
+        "正在查找…".into()
+    } else {
+        String::new()
+    };
+    if status > 0 || !message.is_empty() {
+        let h = status.max(d(29));
+        let y = app.h - h;
+        let band = bx(0, y, app.w, h);
+        p.layout.clear_band(band);
+        p.rect(band, c.surface);
+        p.rect(bx(0, y, app.w, 1), c.line);
+        let hint = crate::tooltip::hint(app, app.hover).map(|h| h.status());
+        let r = bx(d(16), y, app.w - d(32), h);
+        if !message.is_empty() {
+            p.text(
+                r,
+                message.as_str(),
+                12,
+                false,
+                if message == crate::app::COPIED {
+                    c.accent
+                } else if app.write_error || !app.notice.is_empty() {
+                    c.warn
+                } else {
+                    c.sub
+                },
+                Left,
+            )
+        } else if let Some(b) = &app.book {
+            let v = &b.view;
+            let label = if let Some(hint) = hint {
+                hint
+            } else if let Some(s) = &b.selection {
+                s.hint(v.current()).to_string()
+            } else if b.epub.is_some() {
+                format!(
+                    "EPUB   ·   {}   {} pt",
+                    app.epub_font.family, app.epub_font.points
+                )
+            } else {
+                format!(
+                    "{}   ·   第 {} / {} 页",
+                    match v.zoom {
+                        Zoom::Width => "适合宽度",
+                        Zoom::Page => "适合整页",
+                        _ => "自定义缩放",
+                    },
+                    v.current() + 1,
+                    v.pages.len()
+                )
+            };
+            p.text(
+                bx(r.x, y, (app.w / 2).min(d(340)), h),
+                label,
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+            let tw = d(196).min(app.w / 3);
+            let x = app.w - tw - d(75);
+            let f = v.progress();
+            p.rounded(bx(x, y + h / 2 - d(2), tw, d(4)), 2, c.line);
+            p.rounded(
+                bx(x, y + h / 2 - d(2), (tw as f64 * f / 100.) as i32, d(4)),
+                2,
+                c.accent,
+            );
+            p.zone(bx(x, y, tw, h), Progress);
+            p.text(
+                bx(app.w - d(74), y, d(58), h),
+                percent(f),
+                12,
+                true,
+                c.accent,
+                Right,
+            );
+        } else {
+            p.text(
+                r,
+                hint.as_deref()
+                    .unwrap_or("Ctrl + O  打开文件       Ctrl + /  快捷键帮助"),
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+        }
+    }
+    p.layout
+}
+fn percent(f: f64) -> String {
+    if f >= 100. {
+        "100%".into()
+    } else {
+        format!("{:.1}%", f.clamp(0., 99.9))
+    }
+}
+fn time_label(t: u64) -> String {
+    let secs = history::now().saturating_sub(t);
+    if secs < 60 {
+        "刚刚".into()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86400)
+    }
+}
+fn home(p: &mut PaintUi) {
+    let a = p.a;
+    let d = |n| a.d(n);
+    let c = p.palette;
+    let w = a.w;
+    let top = a.area().y;
+    let h = a.h - a.status() - top;
+    let recent = a.recent_indices();
+    if recent.is_empty() && a.show_filters() {
+        let y = top + h / 2;
+        p.text(
+            bx(0, y - d(50), w, d(35)),
+            if a.lib.data.recent.is_empty() {
+                "还没有阅读记录"
+            } else {
+                "没有匹配的记录"
+            },
+            18,
+            true,
+            c.fg,
+            Center,
+        );
+        p.solid(
+            bx(w / 2 - d(57), y + d(6), d(114), d(36)),
+            ResetFilter,
+            "重置筛选",
+        );
+    } else if recent.is_empty() {
+        let cx = w / 2;
+        let cy = top + h / 2;
+        let art = (h - d(150)).clamp(d(55), d(155));
+        let y = cy - (art + d(136)) / 2;
+        p.landscape(bx(cx - art / 2 + d(4), y, art, art));
+        p.text(
+            bx(0, y + art + d(12), w, d(38)),
+            "打开 PDF 或 EPUB 开始阅读",
+            24,
+            true,
+            c.fg,
+            Center,
+        );
+        p.text(
+            bx(0, y + art + d(51), w, d(26)),
+            "将文件拖到这里，阅读进度会自动保存",
+            14,
+            false,
+            c.sub,
+            Center,
+        );
+        p.solid(
+            bx(cx - d(72), y + art + d(95), d(144), d(42)),
+            Open,
+            "选择文件",
+        );
+    } else {
+        let width = d(834).min(w - d(64));
+        let x = (w - width) / 2;
+        let y = top + d(26) - a.home_y;
+        let r = bx(x, y, width, d(144));
+        let first = recent[0];
+        let e = &a.lib.data.recent[first];
+        let prog = e.progress.clamp(0., 100.);
+        if r.bottom() > top {
+            p.rounded(
+                r,
+                16,
+                if a.hover == Book(first) {
+                    c.soft
+                } else {
+                    c.hero
+                },
+            );
+            p.zone(r.intersect(bx(0, top, w, h)), Book(first));
+            let narrow = width < d(590);
+            let art = if narrow { d(74) } else { d(105) };
+            p.landscape(bx(x + d(16), r.y + (r.h - art) / 2, art, art));
+            let sx = x + art + d(32);
+            let tw = width - art - if narrow { d(80) } else { d(200) };
+            p.text(
+                bx(sx, y + d(17), tw, d(24)),
+                if a.filtering() {
+                    "最近阅读"
+                } else {
+                    "上次阅读"
+                },
+                13,
+                true,
+                c.accent,
+                Left,
+            );
+            p.text(
+                bx(sx, y + d(43), tw, d(32)),
+                history::name(&e.path),
+                if narrow { 17 } else { 20 },
+                true,
+                c.fg,
+                Left,
+            );
+            let track = bx(sx, y + d(86), tw.min(d(420)), d(5));
+            p.rounded(track, 3, if a.dark { 0x405579 } else { 0xc9d9f5 });
+            p.rounded(
+                bx(
+                    track.x,
+                    track.y,
+                    (track.w as f64 * prog / 100.) as i32,
+                    track.h,
+                ),
+                3,
+                c.accent,
+            );
+            p.text(
+                bx(sx, y + d(98), tw, d(26)),
+                format!(
+                    "第 {} / {} 页     ·     {}     ·     {}",
+                    e.position.page,
+                    e.pages,
+                    percent(prog),
+                    time_label(e.updated)
+                ),
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+            if !narrow {
+                let b = bx(r.right() - d(144), y + d(53), d(114), d(38));
+                p.rounded(b, 9, crate::draw::PRIMARY);
+                p.text(
+                    bx(b.x + d(8), b.y, d(66), b.h),
+                    "继续阅读",
+                    13,
+                    true,
+                    0xffffff,
+                    Center,
+                );
+                p.icon(bx(b.right() - d(34), b.y, d(23), b.h), Submit, 0xffffff, 18);
+            }
+            let close = bx(r.right() - d(33), r.y + d(4), d(29), d(28));
+            p.icon(
+                close,
+                Cancel,
+                if a.hover == Remove(first) {
+                    c.warn
+                } else {
+                    c.sub
+                },
+                17,
+            );
+            p.zone(close, Remove(first));
+        }
+        let header = y + d(160);
+        p.text(
+            bx(x + d(1), header, width - d(120), d(40)),
+            format!("阅读历史   {}", recent.len()),
+            16,
+            true,
+            c.fg,
+            Left,
+        );
+        let clear = bx(x + width - d(90), header, d(88), d(40));
+        p.text(
+            clear,
+            if a.filtering() {
+                "重置筛选"
+            } else {
+                "清空记录"
+            },
+            13,
+            false,
+            if a.hover == Clear { c.warn } else { c.sub },
+            Right,
+        );
+        p.zone(clear, if a.filtering() { ResetFilter } else { Clear });
+        if recent.len() == 1 {
+            p.rect(bx(x, header + d(43), width, 1), c.line);
+            p.text(
+                bx(x, header + d(54), width, d(32)),
+                "最近打开的文档显示在上方。",
+                13,
+                false,
+                c.sub,
+                Left,
+            );
+        }
+        for (rank, &i) in recent.iter().enumerate().skip(1) {
+            let e = &a.lib.data.recent[i];
+            let yy = header + d(48) + (rank as i32 - 1) * d(75);
+            if yy < top - d(74) {
+                continue;
+            }
+            if yy >= top + h {
+                break;
+            }
+            let r = bx(x, yy, width, d(71));
+            let hot = a.hover == Book(i) || a.hover == Remove(i);
+            p.rounded(r, 10, if hot { c.hover } else { c.surface });
+            p.zone(r, Book(i));
+            let ir = bx(x + d(15), yy + d(15), d(34), d(41));
+            p.vector("M14 3 H62 L87 27 V95 H14 Z", ir, 100., c.soft, 0.);
+            p.vector(
+                "M62 3 V27 H87 M32 49 H68 M32 63 H59",
+                ir,
+                100.,
+                c.accent,
+                5.,
+            );
+            let time = width > d(670);
+            let px = x + width - if time { d(285) } else { d(174) };
+            let tx = x + d(62);
+            let tw = px - tx - d(18);
+            p.text(
+                bx(tx, yy + d(9), tw, d(27)),
+                history::name(&e.path),
+                15,
+                true,
+                c.fg,
+                Left,
+            );
+            p.text(
+                bx(tx, yy + d(36), tw, d(25)),
+                e.path.parent().map(history::display).unwrap_or_default(),
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+            p.text(
+                bx(px, yy + d(12), d(126), d(24)),
+                format!("{} / {}", e.position.page, e.pages),
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+            p.text(
+                bx(px + d(68), yy + d(12), d(58), d(24)),
+                percent(e.progress),
+                12,
+                true,
+                c.accent,
+                Right,
+            );
+            p.rounded(bx(px, yy + d(44), d(126), d(4)), 2, c.line);
+            p.rounded(
+                bx(
+                    px,
+                    yy + d(44),
+                    (d(126) as f64 * e.progress.clamp(0., 100.) / 100.) as i32,
+                    d(4),
+                ),
+                2,
+                c.accent,
+            );
+            if time {
+                p.text(
+                    bx(px + d(135), yy, d(90), r.h),
+                    time_label(e.updated),
+                    12,
+                    false,
+                    c.sub,
+                    Right,
+                )
+            }
+            let rm = bx(r.right() - d(39), yy + d(19), d(32), d(32));
+            p.icon(
+                rm,
+                Cancel,
+                if a.hover == Remove(i) { c.warn } else { c.sub },
+                16,
+            );
+            p.zone(rm, Remove(i));
+        }
+        if a.scroll_max() > 0 {
+            rail(
+                p,
+                bx(w - d(11), top, d(11), h),
+                a.home_y as i64,
+                a.scroll_max() as i64,
+                HomeTrack,
+            )
+        }
+    }
+    let hh = d(66);
+    p.layout.clear_band(bx(0, 0, w, top));
+    p.rect(bx(0, 0, w, hh), c.surface);
+    p.rect(bx(0, hh - 1, w, 1), c.line);
+    p.logo(bx(d(22), (hh - d(32)) / 2, d(32), d(32)));
+    p.text(bx(d(65), 0, w - d(295), hh), TITLE, 18, true, c.fg, Left);
+    p.button(bx(w - d(98), hh / 2 - d(18), d(36), d(36)), Theme, false);
+    p.button(bx(w - d(58), hh / 2 - d(18), d(36), d(36)), Help, false);
+    if a.show_filters() {
+        filters(p);
+        p.solid(
+            bx(w - d(230), hh / 2 - d(18), d(114), d(36)),
+            Open,
+            "打开文件",
+        )
+    }
+}
+fn query_rect(a: &App) -> Box2 {
+    let d = |n| a.d(n);
+    let width = d(834).min(a.w - d(64));
+    let right = (a.w + width) / 2;
+    let field = (width - d(218)).min(d(332));
+    bx(right - field, d(76), field, d(34))
+}
+fn filters(p: &mut PaintUi) {
+    let a = p.a;
+    let d = |n| a.d(n);
+    let c = p.palette;
+    p.rect(bx(0, d(66), a.w, a.bar() - d(66)), c.bg);
+    let x = (a.w - d(834).min(a.w - d(64))) / 2;
+    let field = query_rect(a);
+    let group = bx(x, field.y, d(200), field.h);
+    p.rounded(group, 9, c.line);
+    p.rounded(group.grow(-1), 8, c.surface);
+    for (i, (kind, title)) in [
+        (Filter::All, "全部"),
+        (Filter::Pdf, "PDF"),
+        (Filter::Epub, "EPUB"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tile = bx(
+            x + d(1 + i as i32 * 66),
+            field.y + d(2),
+            d(66),
+            field.h - d(4),
+        );
+        let selected = a.filter == kind;
+        if selected || a.hover == Format(kind) {
+            p.rounded(tile, 7, if selected { c.soft } else { c.hover });
+        }
+        p.text(
+            tile,
+            title,
+            13,
+            selected,
+            if selected { c.accent } else { c.sub },
+            Center,
+        );
+        p.zone(tile, Format(kind));
+    }
+    let editing = a.panel == Panel::Filter;
+    p.rounded(
+        field,
+        9,
+        if editing || a.hover == Find {
+            c.accent
+        } else {
+            c.line
+        },
+    );
+    p.rounded(
+        field.grow(-1),
+        8,
+        if editing { 0xffffff } else { c.surface },
+    );
+    p.icon(
+        bx(field.x + d(3), field.y, d(31), field.h),
+        Find,
+        if editing { 0x536784 } else { c.sub },
+        17,
+    );
+    p.zone(field, Find);
+    let input = query_input(a);
+    if editing {
+        p.layout.edit = input;
+    } else if a.query.is_empty() {
+        p.text(input, "搜索文件名或路径", 13, false, c.sub, Left);
+        if field.w > d(210) {
+            p.text(
+                bx(field.right() - d(72), field.y, d(58), field.h),
+                "Ctrl + F",
+                12,
+                false,
+                c.sub,
+                Right,
+            );
+        }
+    } else {
+        p.text(input, a.query.clone(), 13, false, c.fg, Left);
+    }
+    if !a.query.is_empty() || editing {
+        let clear = bx(field.right() - d(33), field.y, d(31), field.h);
+        p.icon(clear, Cancel, if editing { 0x536784 } else { c.sub }, 16);
+        p.zone(clear, ClearQuery);
+    }
+}
+fn rail(p: &mut PaintUi, r: Box2, value: i64, max: i64, act: Action) {
+    if max <= 0 || r.h < 10 {
+        return;
+    }
+    let h =
+        ((r.h as f64 * r.h as f64 / (max as f64 + r.h as f64)) as i32).clamp(p.d(32).min(r.h), r.h);
+    let y = r.y + ((r.h - h) as f64 * (value as f64 / max as f64)).round() as i32;
+    let on = p.a.hover == act || (act == Track && p.a.hover == Thumb);
+    let w = p.d(if on { 8 } else { 5 });
+    p.rounded(
+        bx(r.x + (r.w - w) / 2, y, w, h),
+        5,
+        if on { p.palette.sub } else { p.palette.rail },
+    );
+    p.zone(r, act);
+    if act == Track {
+        p.zone(bx(r.x, y, r.w, h), Thumb)
+    }
+}
+fn pages(p: &mut PaintUi, b: &Document) {
+    let v = &b.view;
+    let a = v.area;
+    p.zone(a, Canvas);
+    let c = p.palette;
+    for i in v.visible() {
+        let r = v.rect(i);
+        p.wash(r.grow(2).intersect(a), 0x152324, 8);
+        p.wash(r.grow(1).intersect(a), 0x152324, 19);
+        p.rect(
+            r.intersect(a),
+            if b.epub.is_some() && p.a.dark {
+                0x202427
+            } else {
+                0xffffff
+            },
+        );
+        let missing = b.requested.is_some()
+            || b.tiles
+                .iter()
+                .filter(|k| k.page == i)
+                .any(|k| !b.cache.iter().any(|v| v.0 == *k));
+        if missing {
+            // Preview a previous zoom level until the replacement is ready.
+            if let Some((_, Some(img))) = b.cache.iter().find(|(t, pic)| {
+                t.page == i && t.rot == v.rot && t.pw == t.w && t.ph == t.h && pic.is_some()
+            }) {
+                p.preview(r, a, img);
+            }
+        }
+    }
+    for k in &b.tiles {
+        if b.requested.is_some() && k.pw == k.w && k.ph == k.h {
+            continue;
+        }
+        let r = v.rect(k.page);
+        let dest = bx(r.x + k.x, r.y + k.y, k.w, k.h);
+        let clip = dest.intersect(a);
+        if clip.w <= 0 || clip.h <= 0 {
+            continue;
+        }
+        if let Some((_, cached)) = b.cache.iter().find(|e| e.0 == *k) {
+            if let Some(img) = cached {
+                let src = img.data_as_u8_slice();
+                let buf = p.pix.data_mut();
+                let len = clip.w as usize * 4;
+                let mut si = ((clip.y - dest.y) * k.w + clip.x - dest.x) as usize * 4;
+                let mut di = (clip.y * p.a.w + clip.x) as usize * 4;
+                for _ in 0..clip.h {
+                    buf[di..di + len].copy_from_slice(&src[si..si + len]);
+                    si += k.w as usize * 4;
+                    di += p.a.w as usize * 4;
+                }
+            } else {
+                p.text(clip, "此区域无法渲染", 14, false, 0xa3483e, Center)
+            }
+        }
+    }
+    for r in b.hit_rects() {
+        p.wash(r.grow(1).intersect(a), 0xffbc22, 118)
+    }
+    if let Some(s) = &b.selection {
+        for r in s.rects(v) {
+            p.wash(r, 0x449af6, 100);
+        }
+    }
+    if !p.a.controls_hidden {
+        rail(
+            p,
+            bx(a.right() - p.d(13), a.y, p.d(13), a.h),
+            v.y,
+            v.max_y,
+            Track,
+        );
+    }
+    if p.a.side() > 0 {
+        let d = |n| p.a.d(n);
+        let sw = p.a.side();
+        let h = d(36);
+        p.rect(bx(0, a.y, sw, a.h), c.surface);
+        p.rect(bx(sw - 1, a.y, 1, a.h), c.line);
+        let header = d(46);
+        let side = bx(0, a.y + header, sw - 1, a.h - header);
+        let index = if b.toc.is_empty() {
+            Some(v.current())
+        } else {
+            b.toc.iter().rposition(|s| s.page <= v.current())
+        };
+        let total = if b.toc.is_empty() {
+            v.pages.len()
+        } else {
+            b.toc.len()
+        };
+        for i in (p.a.toc_y / h) as usize..total {
+            let y = side.y + i as i32 * h - p.a.toc_y;
+            if y >= a.bottom() {
+                break;
+            }
+            let row = bx(d(7), y, sw - d(17), h).intersect(side);
+            let (level, page, name) = if let Some(mark) = b.toc.get(i) {
+                (mark.level.min(4) as i32, mark.page, mark.title.clone())
+            } else {
+                (0, i, format!("第 {} 页", i + 1))
+            };
+            let hit = index == Some(i);
+            if hit || p.a.hover == Select(i) {
+                p.rounded(row.grow(-1), 6, if hit { c.soft } else { c.hover })
+            }
+            p.zone(row, Select(i));
+            if row.h < d(21) {
+                continue;
+            }
+            let x = d(16 + level * 11);
+            p.text(
+                bx(x, row.y, sw - x - d(54), row.h),
+                name,
+                13,
+                hit,
+                if hit { c.accent } else { c.fg },
+                Left,
+            );
+            if !b.toc.is_empty() {
+                p.text(
+                    bx(sw - d(56), row.y, d(36), row.h),
+                    (page + 1).to_string(),
+                    12,
+                    false,
+                    c.sub,
+                    Right,
+                )
+            }
+        }
+        p.text(
+            bx(d(17), a.y, sw - d(64), header),
+            if b.toc.is_empty() { "页面" } else { "目录" },
+            15,
+            true,
+            c.fg,
+            Left,
+        );
+        let x = bx(sw - d(43), a.y + d(7), d(32), d(32));
+        p.icon(x, Cancel, c.sub, 17);
+        p.zone(x, Sidebar);
+        rail(
+            p,
+            bx(sw - d(10), side.y, d(10), side.h),
+            p.a.toc_y as i64,
+            p.a.toc_max() as i64,
+            TocTrack,
+        );
+    }
+}
+fn reader(p: &mut PaintUi, b: &Document) {
+    let a = p.a;
+    let d = |n| a.d(n);
+    let c = p.palette;
+    let w = a.w;
+    let h = a.bar();
+    let v = &b.view;
+    pages(p, b);
+    if a.controls_hidden || a.inline_editor() {
+        return;
+    }
+    p.rect(bx(0, 0, w, h), c.surface);
+    p.rect(bx(0, h - 1, w, 1), c.line);
+    let compact = w < d(720);
+    let small = w < d(620);
+    let field = d(if compact { 92 } else { 112 });
+    let epub = b.epub.is_some();
+    let zoom = d(if epub {
+        if compact { 76 } else { 102 }
+    } else {
+        60
+    });
+    let pad = d(if compact { 5 } else { 12 });
+    let buttons = if small {
+        12
+    } else if compact {
+        14
+    } else {
+        15
+    };
+    let step = d(if small {
+        29
+    } else if compact {
+        32
+    } else {
+        36
+    })
+    .min((w - field - zoom - 2 * pad - d(24)) / buttons);
+    let sy = (h - step) / 2;
+    let mut left = d(10);
+    let mut right = w - d(10);
+    for act in [History, Open, Sidebar] {
+        p.button(bx(left, sy, step, step), act, act == Sidebar && a.sidebar);
+        left += step;
+    }
+    for act in [Full, Help, Theme, Find, TextMode, Rotate] {
+        if (epub && act == Rotate)
+            || (compact && act == Help)
+            || (small && matches!(act, Theme | Rotate))
+        {
+            continue;
+        }
+        right -= step;
+        p.button(
+            bx(right, sy, step, step),
+            act,
+            (act == Find && a.panel == Panel::Search) || (act == TextMode && b.selection.is_some()),
+        )
+    }
+    let span = if epub { 4 } else { 6 } * step + field + zoom + 2 * pad;
+    let mut x = ((w - span) / 2).min(right - span).max(left);
+    p.button(bx(x, sy, step, step), Prev, false);
+    x += step;
+    let page = bx(x, sy, field, step);
+    p.rounded(
+        page.grow(-d(2)),
+        7,
+        if a.hover == Go { c.hover } else { c.bg },
+    );
+    p.zone(page, Go);
+    p.text(
+        page,
+        format!("{}  /  {}", v.current() + 1, v.pages.len()),
+        13,
+        true,
+        c.fg,
+        Center,
+    );
+    x += field;
+    p.button(bx(x, sy, step, step), Next, false);
+    x += step + pad;
+    p.rect(bx(x, h / 2 - d(9), 1, d(18)), c.line);
+    x += pad;
+    p.button(bx(x, sy, step, step), Minus, false);
+    x += step;
+    let z = bx(x, sy, zoom, step);
+    if epub {
+        p.rounded(
+            z.grow(-d(1)),
+            7,
+            if a.hover == Font { c.soft } else { c.bg },
+        );
+        p.text(
+            z,
+            format!("Aa   {} pt", a.epub_font.points),
+            13,
+            true,
+            c.accent,
+            Center,
+        );
+        p.zone(z, Font);
+        p.button(bx(x + zoom, sy, step, step), Plus, false);
+        return;
+    }
+    p.text(
+        z,
+        format!("{:.0}%", v.percent()),
+        13,
+        true,
+        if a.hover == Actual { c.accent } else { c.fg },
+        Center,
+    );
+    p.zone(z, Actual);
+    x += zoom;
+    p.button(bx(x, sy, step, step), Plus, false);
+    x += step;
+    p.button(bx(x, sy, step, step), FitWidth, v.zoom == Zoom::Width);
+    x += step;
+    p.button(bx(x, sy, step, step), FitPage, v.zoom == Zoom::Page);
+}
+fn query_input(a: &App) -> Box2 {
+    let d = |n| a.d(n);
+    let r = query_rect(a);
+    bx(r.x + d(36), r.y + d(5), r.w - d(69), d(24))
+}
+fn editor_top(a: &App) -> i32 {
+    if a.inline_editor() { 0 } else { a.bar() }
+}
+pub fn edit_box(a: &App) -> Box2 {
+    let d = |n| a.d(n);
+    if a.panel == Panel::Filter {
+        return query_input(a);
+    }
+    let w = a.w;
+    let search = a.panel == Panel::Search;
+    let tw = if a.panel == Panel::Page {
+        d(104)
+    } else {
+        d(312).min(w - d(245))
+    };
+    let x = (w - tw - d(if search { 210 } else { 202 })) / 2;
+    bx(
+        x + d(80) + d(7),
+        editor_top(a) + d(7) + d(5),
+        tw - d(14),
+        d(23),
+    )
+}
+fn edit(p: &mut PaintUi) {
+    let a = p.a;
+    let d = |n| a.d(n);
+    let c = p.palette;
+    let y = editor_top(a);
+    let w = a.w;
+    p.rect(
+        bx(0, y, w, if a.inline_editor() { d(50) } else { d(48) }),
+        c.surface,
+    );
+    p.rect(bx(0, y + d(48) - 1, w, 1), c.line);
+    let search = a.panel == Panel::Search;
+    let tw = if a.panel == Panel::Page {
+        d(104)
+    } else {
+        d(312).min(w - d(245))
+    };
+    let x = (w - tw - d(if search { 210 } else { 202 })) / 2;
+    p.text(
+        bx(x, y, d(76), d(48)),
+        match a.panel {
+            Panel::Password => "文档密码",
+            Panel::Search => "查找文字",
+            _ => "跳转页码",
+        },
+        14,
+        true,
+        c.fg,
+        Left,
+    );
+    let field = bx(x + d(80), y + d(7), tw, d(33));
+    p.rounded(field, 7, c.accent);
+    p.rounded(field.grow(-1), 6, 0xffffff);
+    p.layout.edit = edit_box(a);
+    let x = field.right() + d(6);
+    if search {
+        p.button(bx(x, y + d(7), d(33), d(33)), Backward, false);
+        p.button(bx(x + d(36), y + d(7), d(33), d(33)), Submit, false);
+    } else {
+        p.solid(
+            bx(x, y + d(7), d(68), d(33)),
+            Submit,
+            if a.panel == Panel::Page {
+                "跳转"
+            } else {
+                "打开"
+            },
+        )
+    }
+    p.button(bx(x + d(74), y + d(7), d(33), d(33)), Cancel, false)
+}
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("打开文件 / 返回历史", "Ctrl + O / Ctrl + H"),
+    ("打开目录 / 跳页", "Ctrl + B / Ctrl + G"),
+    ("查找文字", "Ctrl + F"),
+    ("下一个 / 上一个结果", "F3 / Shift + F3"),
+    ("切换文本选择 / 复制选区", "V / Ctrl + C"),
+    ("滚动 / 拖动纸面", "滚轮 / 按住鼠标左键"),
+    ("上一页 / 下一页", "← / →"),
+    ("向上 / 向下翻屏", "Page Up / Page Down"),
+    ("以鼠标为中心缩放", "Ctrl + 滚轮"),
+    ("适合整页", "Ctrl + 0"),
+    ("实际大小（100%）", "Ctrl + 1"),
+    ("适合宽度", "Ctrl + 2"),
+    ("旋转 / 切换主题", "R / Ctrl + D"),
+    ("隐藏或显示阅读控件", "Tab"),
+    ("进入或退出全屏", "F11 或 Alt + Enter"),
+    ("打开或关闭快捷键帮助", "Ctrl + /"),
+    ("关闭面板或退出全屏", "Esc"),
+];
+
+fn modal(p: &mut PaintUi) {
+    let a = p.a;
+    let d = |n| a.d(n);
+    let c = p.palette;
+    let cx = a.w / 2;
+    let cy = a.h / 2;
+    let clear = a.panel == Panel::Clear;
+    let compact = !clear && a.h < d(416);
+    let header = d(if compact { 44 } else { 58 });
+    let footer = d(if compact { 6 } else { 14 });
+    let count = SHORTCUTS.len() as i32;
+    let w = d(if clear { 400 } else { 492 }).min(a.w - d(24));
+    let h = if clear {
+        d(190).min(a.h - d(20))
+    } else {
+        (header + d(27 * count) + footer).min(a.h - d(if compact { 12 } else { 20 }))
+    };
+    let r = bx(cx - w / 2, cy - h / 2, w, h);
+    let x = r.x + d(24);
+    p.rounded(r.grow(1), 16, c.line);
+    p.rounded(r, 16, c.surface);
+    p.text(
+        bx(x, r.y, w - d(84), header),
+        if clear {
+            "清空阅读历史？"
+        } else {
+            "快捷键"
+        },
+        19,
+        true,
+        c.fg,
+        Left,
+    );
+    p.button(
+        bx(r.right() - d(48), r.y + (header - d(32)) / 2, d(32), d(32)),
+        Cancel,
+        false,
+    );
+    if clear {
+        p.text(
+            bx(x, r.y + d(59), w - d(48), d(26)),
+            "将移除全部阅读记录及已保存的进度。",
+            14,
+            false,
+            c.fg,
+            Left,
+        );
+        p.text(
+            bx(x, r.y + d(85), w - d(48), d(26)),
+            "原始文件会保留。",
+            14,
+            false,
+            c.sub,
+            Left,
+        );
+        let rr = bx(r.right() - d(122), r.bottom() - d(60), d(98), d(36));
+        p.solid(rr, Confirm, "清空记录");
+        let cancel = bx(rr.x - d(94), rr.y, d(80), rr.h);
+        p.rounded(cancel, 8, if a.hover == Cancel { c.hover } else { c.bg });
+        p.text(cancel, "取消", 14, false, c.fg, Center);
+        p.zone(cancel, Cancel)
+    } else {
+        let space = h - header - footer;
+        let font = if space < d(20 * count) { 12 } else { 13 };
+        let right = r.right() - d(24);
+        let keys = cx + d(6);
+        // Round the row boundaries independently to avoid accumulating
+        // fractional DPI rounding errors down the list.
+        let top = |i: i32| r.y + header + space * i / count;
+        for (i, &(label, key)) in SHORTCUTS.iter().enumerate() {
+            let (label, key) = match (a.is_epub(), i) {
+                (true, 5) => ("滚轮翻页 / 拖动纸面", "滚轮 / 按住鼠标左键"),
+                (true, 8) => ("选择阅读字体与字号", "F"),
+                (true, 9) => ("调节字号", "Ctrl + 滚轮"),
+                (true, 10) => ("恢复默认字号", "Ctrl + 1"),
+                (true, 11) => ("增大 / 减小字号", "Ctrl + 加号 / 减号"),
+                (true, 12) => ("切换主题", "Ctrl + D"),
+                (_, 2) if a.book.is_none() => ("筛选历史 / 查找文字", "Ctrl + F"),
+                _ => (label, key),
+            };
+            let y = top(i as i32);
+            let rh = top(i as i32 + 1) - y;
+            p.rect(bx(x, y, right - x, 1), c.line);
+            p.text(bx(x, y, cx - d(6) - x, rh), label, font, false, c.fg, Left);
+            p.text(
+                bx(keys, y, right - keys, rh),
+                key,
+                font,
+                true,
+                c.accent,
+                Right,
+            );
+        }
+    }
+}

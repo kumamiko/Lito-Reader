@@ -1,0 +1,793 @@
+use crate::{
+    epub::{self, ReaderFont, Spec},
+    find::{Hit, Lookup},
+    history::*,
+    pdf::{self, Chapter, Event, Task, Worker},
+    selection::Selection,
+    view::*,
+};
+use hayro::vello_cpu::Pixmap;
+use std::{collections::VecDeque, path::PathBuf};
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Pdf,
+    Epub,
+}
+pub const TITLE: &str = "Lito Reader";
+pub const COPIED: &str = "已复制所选文字";
+pub const CACHE: usize = 20 * 1024 * 1024;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    None,
+    Open,
+    History,
+    Format(Filter),
+    ResetFilter,
+    ClearQuery,
+    Font,
+    Theme,
+    Help,
+    Full,
+    ToggleControls,
+    TextMode,
+    Sidebar,
+    Find,
+    Go,
+    Prev,
+    Next,
+    Minus,
+    Plus,
+    Actual,
+    FitWidth,
+    FitPage,
+    Rotate,
+    Book(usize),
+    Remove(usize),
+    Clear,
+    Confirm,
+    Cancel,
+    Jump(usize),
+    Select(usize),
+    Submit,
+    Backward,
+    Canvas,
+    Thumb,
+    Track,
+    Progress,
+    HomeTrack,
+    TocTrack,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Panel {
+    #[default]
+    None,
+    Search,
+    Filter,
+    Page,
+    Password,
+    Help,
+    Clear,
+}
+impl Panel {
+    pub fn edit(self) -> bool {
+        matches!(
+            self,
+            Self::Filter | Self::Search | Self::Page | Self::Password
+        )
+    }
+}
+pub struct Book {
+    pub epub: Option<epub::Map>,
+    pub requested: Option<Spec>,
+    pub worker: Worker,
+    pub path: PathBuf,
+    pub view: View,
+    pub toc: Vec<Chapter>,
+    pub tiles: Vec<Tile>,
+    pub cache: VecDeque<(Tile, Option<Pixmap>)>,
+    pub used: usize,
+    pub hit: Option<Hit>,
+    pub needle: String,
+    pub serial: u64,
+    pub finding: bool,
+    pub selection: Option<Selection>,
+}
+impl Book {
+    pub fn sync_text(&mut self) {
+        if self.requested.is_some() {
+            return;
+        }
+        if let Some(s) = &mut self.selection
+            && let Some(wanted) = s.requests(&self.view)
+        {
+            let _ = self.worker.tx.send(Task::Text(wanted));
+        }
+    }
+    pub fn copy_selection(&mut self) {
+        if let Some(s) = &mut self.selection {
+            s.request_copy();
+            self.sync_text();
+        }
+    }
+    pub fn select_at(&mut self, x: i32, y: i32, start: bool) {
+        if let Some(s) = &mut self.selection {
+            if start {
+                s.begin(&self.view, x, y)
+            } else {
+                s.extend(&self.view, x, y)
+            }
+        }
+    }
+    fn trim(&mut self) {
+        let mut index = self.cache.len();
+        while self.used > CACHE && index > 0 {
+            index -= 1;
+            if !self.tiles.contains(&self.cache[index].0) {
+                let (key, bmp) = self.cache.remove(index).unwrap();
+                if bmp.is_some() {
+                    self.used -= key.bytes()
+                }
+            }
+        }
+        while self.cache.len() > 256 && self.cache.back().is_some_and(|x| x.1.is_none()) {
+            self.cache.pop_back();
+        }
+    }
+    pub fn refresh(&mut self) {
+        if let Some(map) = &mut self.epub {
+            map.moved(self.view.current());
+        }
+        if self.requested.is_some() {
+            return;
+        }
+        self.sync_text();
+        let tiles = self.view.tiles();
+        if tiles == self.tiles {
+            return;
+        }
+        self.tiles = tiles;
+        let mut want = Vec::new();
+        for &t in &self.tiles {
+            if let Some(i) = self.cache.iter().position(|a| a.0 == t) {
+                let item = self.cache.remove(i).unwrap();
+                self.cache.push_front(item)
+            } else {
+                want.push(t)
+            }
+        }
+        self.trim();
+        let _ = self.worker.tx.send(Task::Draw(want));
+    }
+    fn image(&mut self, t: Tile, pic: Option<Pixmap>) {
+        if self.cache.iter().any(|v| v.0 == t) {
+            return;
+        }
+        // A result from an obsolete zoom is expensive and never current.
+        if !self.tiles.contains(&t) {
+            return;
+        }
+        if pic.is_some() {
+            self.used += t.bytes()
+        }
+        self.cache.push_front((t, pic));
+        self.trim()
+    }
+    pub fn record(&self) -> Entry {
+        Entry {
+            path: self.path.clone(),
+            epub_offset: self.epub.as_ref().map(|m| m.offset(self.view.current())),
+            pages: self.view.pages.len(),
+            updated: now(),
+            position: self.view.position(),
+            progress: (self.view.progress() * 100.).round() / 100.,
+        }
+    }
+    pub fn hit_rects(&self) -> Vec<Box2> {
+        let Some(h) = &self.hit else { return vec![] };
+        let page = self.view.rect(h.page);
+        let (w, height) = self.view.dims[h.page];
+        let (rw, rh) = if self.view.rot % 2 == 0 {
+            (w, height)
+        } else {
+            (height, w)
+        };
+        let t = pdf::turn(self.view.rot, w, height);
+        h.boxes
+            .iter()
+            .map(|b| {
+                let r = t.transform_rect_bbox(*b);
+                let sx = page.w as f64 / rw;
+                let sy = page.h as f64 / rh;
+                let x = (sx * r.x0).clamp(0., page.w as f64) as i32;
+                let y = (sy * r.y0).clamp(0., page.h as f64) as i32;
+                bx(
+                    page.x + x,
+                    page.y + y,
+                    (sx * r.width()).clamp(2., page.w as f64) as i32,
+                    (sy * r.height()).clamp(2., page.h as f64) as i32,
+                )
+            })
+            .collect()
+    }
+}
+pub struct Pending {
+    pub path: PathBuf,
+    pub worker: Worker,
+    pub retry: bool,
+}
+pub struct App {
+    pub epub_font: ReaderFont,
+    pub filter: Filter,
+    pub query: String,
+    wheel_delta: f64,
+    pub lib: Library,
+    pub book: Option<Book>,
+    pub opening: Option<Pending>,
+    pub locked: Option<PathBuf>,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f64,
+    pub dark: bool,
+    pub full: bool,
+    pub controls_hidden: bool,
+    window_controls_hidden: bool,
+    pub sidebar: bool,
+    pub toc_y: i32,
+    pub home_y: i32,
+    pub hover: Action,
+    pub panel: Panel,
+    pub notice: String,
+    pub dirty: bool,
+    pub write_error: bool,
+}
+impl App {
+    pub fn new(path: PathBuf, dark: bool) -> Self {
+        Self {
+            lib: Library::new(path),
+            epub_font: ReaderFont::default(),
+            filter: Filter::All,
+            query: String::new(),
+            wheel_delta: 0.,
+            book: None,
+            opening: None,
+            locked: None,
+            w: 1024,
+            h: 788,
+            scale: 1.,
+            dark,
+            full: false,
+            controls_hidden: false,
+            window_controls_hidden: false,
+            sidebar: false,
+            toc_y: 0,
+            home_y: 0,
+            hover: Action::None,
+            panel: Panel::None,
+            notice: String::new(),
+            dirty: false,
+            write_error: false,
+        }
+    }
+    pub fn d(&self, n: i32) -> i32 {
+        (n as f64 * self.scale).round() as i32
+    }
+    // Called alongside the native style change, before resizing the viewport.
+    // Tab in fullscreen must not change the previous window's layout.
+    pub fn set_fullscreen(&mut self, full: bool) {
+        if self.full == full {
+            return;
+        }
+        self.full = full;
+        if full {
+            self.window_controls_hidden = self.controls_hidden;
+            self.controls_hidden = true;
+        } else {
+            self.controls_hidden = self.window_controls_hidden;
+        }
+        self.hover = Action::None;
+    }
+    pub fn is_epub(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| b.epub.is_some())
+    }
+    pub fn set_font(&mut self, font: ReaderFont) {
+        self.epub_font = font.checked();
+        self.relayout()
+    }
+    pub fn filtering(&self) -> bool {
+        self.filter != Filter::All || !self.query.is_empty()
+    }
+    pub fn show_filters(&self) -> bool {
+        self.filtering() || self.panel == Panel::Filter || !self.lib.data.recent.is_empty()
+    }
+    pub fn set_query(&mut self, q: String) {
+        self.query = q;
+        self.home_y = 0;
+        self.hover = Action::None;
+    }
+    pub fn recent_indices(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        self.lib
+            .data
+            .recent
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let kind = match self.filter {
+                    Filter::All => true,
+                    Filter::Pdf => e
+                        .path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("pdf")),
+                    Filter::Epub => epub::is_epub(&e.path),
+                };
+                (kind && (q.is_empty() || display(&e.path).to_lowercase().contains(&q)))
+                    .then_some(i)
+            })
+            .collect()
+    }
+    pub fn bar(&self) -> i32 {
+        if self.controls_hidden {
+            0
+        } else if self.book.is_some() {
+            self.d(50)
+        } else if self.show_filters() {
+            self.d(116)
+        } else {
+            self.d(66)
+        }
+    }
+    pub fn status(&self) -> i32 {
+        if self.controls_hidden { 0 } else { self.d(29) }
+    }
+    pub fn side(&self) -> i32 {
+        if self.sidebar && !self.controls_hidden && self.book.is_some() {
+            self.d(252).min(self.w / 3)
+        } else {
+            0
+        }
+    }
+    // Reuse the toolbar for transient EPUB input, keeping the same page
+    // numbers and search coordinates before and after confirming.
+    pub fn inline_editor(&self) -> bool {
+        self.is_epub()
+            && (self.panel == Panel::Page || self.panel == Panel::Search && !self.controls_hidden)
+    }
+    pub fn area(&self) -> Box2 {
+        let top = self.bar()
+            + if self.panel.edit() && self.panel != Panel::Filter && !self.inline_editor() {
+                self.d(48)
+            } else {
+                0
+            };
+        bx(
+            self.side(),
+            top,
+            (self.w - self.side()).max(1),
+            (self.h - top - self.status()).max(1),
+        )
+    }
+    pub fn scroll_max(&self) -> i32 {
+        let list = if self.filtering() {
+            self.recent_indices().len()
+        } else {
+            self.lib.data.recent.len()
+        };
+        let hero = if list > 0 { self.d(164) } else { 0 };
+        (self.area().y + hero + self.d(96) + list.saturating_sub(1) as i32 * self.d(75) - self.h
+            + self.status())
+        .max(0)
+    }
+    pub fn toc_max(&self) -> i32 {
+        self.book.as_ref().map_or(0, |b| {
+            let n = if b.toc.is_empty() {
+                b.view.pages.len()
+            } else {
+                b.toc.len()
+            };
+            (n as i32 * self.d(36) + self.d(60) - self.area().h).max(0)
+        })
+    }
+    pub fn resize(&mut self, w: i32, h: i32, s: f64) {
+        self.w = w;
+        self.h = h;
+        self.scale = s;
+        self.relayout();
+    }
+    pub fn relayout(&mut self) {
+        let area = self.area();
+        self.home_y = self.home_y.clamp(0, self.scroll_max());
+        if self.side() > 0 {
+            self.toc_y = self.toc_y.clamp(0, self.toc_max());
+        }
+        if let Some(b) = self.book.as_mut() {
+            b.view.resize(area, self.scale);
+            if let Some(epub) = &b.epub {
+                let spec = Spec::new(area, self.scale, &self.epub_font, self.dark);
+                if b.requested.as_ref().unwrap_or(&epub.spec) != &spec {
+                    b.serial += 1;
+                    b.hit = None;
+                    b.finding = false;
+                    if b.worker.tx.send(Task::Reflow(spec.clone())).is_ok() {
+                        b.requested = Some(spec);
+                    }
+                }
+            }
+            b.refresh()
+        }
+    }
+    pub fn panel(&mut self, p: Panel) {
+        if self.panel == Panel::Search
+            && p != Panel::Search
+            && let Some(b) = &mut self.book
+        {
+            b.serial += 1;
+            b.hit = None;
+            b.finding = false;
+            let _ = b.worker.tx.send(Task::Find(None));
+        }
+        if p != Panel::Password {
+            self.locked = None;
+        }
+        self.notice.clear();
+        self.panel = p;
+        self.relayout();
+    }
+    pub fn save(&mut self) {
+        if self.dirty
+            && let Some(b) = &self.book
+        {
+            self.lib.edit(Change::Book(b.record()));
+        }
+        self.dirty = false;
+        self.write_error = self.lib.flush().is_err();
+    }
+    pub fn open(&mut self, path: PathBuf, password: String, wake: impl Fn() + Send + 'static) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.opening = None;
+        if !epub::is_epub(&path)
+            && !path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+        {
+            self.notice = "请选择 PDF 或 EPUB 文件。".into();
+            return;
+        }
+        self.panel(Panel::None);
+        let retry = !password.is_empty();
+        let top = if self.controls_hidden { 0 } else { self.d(50) };
+        let spec = Spec::new(
+            bx(0, top, self.w, (self.h - top - self.status()).max(1)),
+            self.scale,
+            &self.epub_font,
+            self.dark,
+        );
+        match Worker::start(path.clone(), password, spec, wake) {
+            Ok(worker) => {
+                self.opening = Some(Pending {
+                    path,
+                    worker,
+                    retry,
+                })
+            }
+            Err(_) => self.notice = "无法启动阅读线程。".into(),
+        }
+    }
+    pub fn poll(&mut self) {
+        if let Some(p) = self.opening.as_ref()
+            && let Ok(e) = p.worker.rx.try_recv()
+        {
+            let p = self.opening.take().unwrap();
+            match e {
+                Event::Failed(e) => self.notice = e,
+                Event::Password => {
+                    self.locked = Some(p.path);
+                    self.panel(Panel::Password);
+                    if p.retry {
+                        self.notice = "密码不正确，请重试。".into()
+                    }
+                }
+                Event::Opened(mut info) => {
+                    self.save();
+                    self.lib.refresh();
+                    self.book = None;
+                    self.sidebar = false;
+                    self.locked = None;
+                    self.panel = Panel::None;
+                    self.toc_y = 0;
+                    self.home_y = 0;
+                    self.wheel_delta = 0.;
+                    let saved = self.lib.data.find(&p.path);
+                    let pos = if let Some(map) = &mut info.epub {
+                        map.restore(saved.and_then(|e| e.epub_offset).unwrap_or(0))
+                    } else {
+                        saved.map(|e| e.position).unwrap_or_default()
+                    };
+                    // Use the final reading rectangle before clamping a saved
+                    // anchor near the end of the last page.
+                    let top = if self.controls_hidden { 0 } else { self.d(50) };
+                    let area = bx(0, top, self.w, (self.h - top - self.status()).max(1));
+                    let view = View::new(info.dims, area, self.scale, pos);
+                    self.book = Some(Book {
+                        worker: p.worker,
+                        epub: info.epub,
+                        requested: None,
+                        path: p.path,
+                        view,
+                        toc: info.toc,
+                        tiles: vec![],
+                        cache: VecDeque::new(),
+                        used: 0,
+                        hit: None,
+                        needle: String::new(),
+                        serial: 0,
+                        finding: false,
+                        selection: None,
+                    });
+                    self.relayout();
+                    self.dirty = true;
+                    self.notice.clear();
+                }
+                _ => (),
+            }
+        }
+        if let Some(b) = self.book.as_mut() {
+            while let Ok(event) = b.worker.rx.try_recv() {
+                match event {
+                    Event::Opened(info) => {
+                        let Some(mut map) = info.epub else { continue };
+                        if Some(&map.spec) != b.requested.as_ref() {
+                            continue;
+                        }
+                        let old = b.epub.as_ref().unwrap().offset(b.view.current());
+                        let pos = map.restore(old);
+                        b.view = View::new(info.dims, b.view.area, self.scale, pos);
+                        b.toc = info.toc;
+                        b.epub = Some(map);
+                        b.requested = None;
+                        b.tiles.clear();
+                        b.cache.clear();
+                        b.used = 0;
+                        b.selection = b.selection.take().map(|_| Selection::default());
+                        b.refresh();
+                        self.dirty = true;
+                    }
+                    Event::Image(key, pix) => b.image(key, pix),
+                    Event::Text(index, page) => {
+                        if let Some(s) = &mut b.selection {
+                            s.receive(index, page);
+                            b.sync_text();
+                        }
+                    }
+                    Event::Failed(e) => {
+                        self.notice = e;
+                        b.requested = None;
+                        b.finding = false;
+                    }
+                    Event::Found(id, hit) if id == b.serial => {
+                        b.finding = false;
+                        b.hit = hit;
+                        if let Some(h) = &b.hit {
+                            b.view.go(h.page);
+                            if b.epub.is_none()
+                                && let Some(r) = b.hit_rects().first()
+                            {
+                                let a = b.view.area;
+                                let y = b.view.y + i64::from(r.y - a.y - a.h / 3);
+                                let x = r.x - a.x + r.w / 2 - a.w / 2;
+                                b.view.scroll(y, x);
+                            }
+                            self.dirty = true;
+                            b.refresh();
+                        } else {
+                            self.notice = if b.epub.is_some() {
+                                "未找到匹配的文字。"
+                            } else {
+                                "未找到匹配的文字。扫描件需要已有文字层。"
+                            }
+                            .into()
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    pub fn search(&mut self, text: String, back: bool) {
+        let Some(b) = self.book.as_mut() else { return };
+        if text.trim().is_empty() {
+            self.notice = "请输入要查找的文字。".into();
+            return;
+        }
+        self.notice.clear();
+        let prev = b.hit.as_ref().filter(|_| text == b.needle);
+        b.serial += 1;
+        let q = Lookup {
+            id: b.serial,
+            from: prev.map_or(b.view.current(), |h| h.page),
+            after: prev.map(|h| h.index),
+            query: text.clone(),
+            prev: back,
+            step: 0,
+        };
+        b.needle = text;
+        b.finding = true;
+        let _ = b.worker.tx.send(Task::Find(Some(q)));
+    }
+    pub fn change(&mut self, f: impl FnOnce(&mut View)) {
+        if let Some(b) = &mut self.book {
+            let before = b.view.position();
+            f(&mut b.view);
+            b.refresh();
+            if before != b.view.position() {
+                self.dirty = true;
+            }
+        }
+    }
+    pub fn zoom(&mut self, factor: f64, center: Option<(i32, i32)>) {
+        if self.is_epub() {
+            let mut font = self.epub_font.clone();
+            font.points = if factor > 1. {
+                font.points + 1
+            } else {
+                font.points - 1
+            };
+            self.set_font(font);
+            return;
+        }
+        self.change(|v| {
+            let p = (v.percent() * factor).clamp(10., 800.);
+            v.zoom_at(Zoom::Percent((p * 10.).round() / 10.), center)
+        })
+    }
+    pub fn act(&mut self, action: Action) {
+        use Action::*;
+        self.notice.clear();
+        match action {
+            History => {
+                self.save();
+                self.opening = Option::None;
+                self.book = Option::None;
+                self.controls_hidden = false;
+                self.sidebar = false;
+                self.home_y = 0;
+                self.lib.refresh();
+                self.panel(Panel::None)
+            }
+            Theme => {
+                self.dark = !self.dark;
+                if self.is_epub() {
+                    self.relayout()
+                }
+            }
+            Format(kind) => {
+                self.filter = kind;
+                self.home_y = 0;
+                self.hover = None;
+                self.relayout()
+            }
+            ResetFilter | ClearQuery => {
+                if action == ResetFilter {
+                    self.filter = Filter::All;
+                }
+                self.set_query(String::new());
+                self.panel(Panel::None);
+            }
+            Find if self.book.is_none() => self.panel(Panel::Filter),
+            Actual if self.is_epub() => {
+                let mut f = self.epub_font.clone();
+                f.points = ReaderFont::default().points;
+                self.set_font(f)
+            }
+            FitPage | FitWidth | Rotate if self.is_epub() => (),
+            Help => self.panel(if self.panel == Panel::Help {
+                Panel::None
+            } else {
+                Panel::Help
+            }),
+            Clear if !self.filtering() => self.panel(Panel::Clear),
+            Confirm => {
+                if self.panel == Panel::Clear {
+                    self.lib.edit(Change::Clear);
+                    self.save();
+                    self.panel(Panel::None);
+                }
+            }
+            Remove(i) => {
+                if let Some(entry) = self.lib.data.recent.get(i) {
+                    self.lib.edit(Change::Remove(entry.path.clone()));
+                    self.save();
+                    self.relayout()
+                }
+            }
+            Cancel => {
+                if self.panel == Panel::Filter {
+                    self.set_query(String::new());
+                }
+                self.opening = Option::None;
+                self.panel(Panel::None)
+            }
+            TextMode if self.panel != Panel::Password => {
+                if let Some(b) = self.book.as_mut() {
+                    if b.selection.take().is_some() {
+                        let _ = b.worker.tx.send(Task::Text(Vec::new()));
+                    } else {
+                        b.selection = Some(Selection::default());
+                        b.sync_text();
+                    }
+                }
+            }
+            ToggleControls
+                if self.book.is_some()
+                    && matches!(self.panel, Panel::None | Panel::Search | Panel::Page) =>
+            {
+                self.controls_hidden = !self.controls_hidden;
+                self.hover = Action::None;
+                self.panel(Panel::None);
+            }
+            Sidebar if self.book.is_some() => {
+                self.sidebar = self.controls_hidden || !self.sidebar;
+                self.controls_hidden = false;
+                self.relayout();
+                if self.sidebar
+                    && let Some(b) = &self.book
+                {
+                    let page = b.view.current();
+                    let i = if b.toc.is_empty() {
+                        page
+                    } else {
+                        b.toc.iter().rposition(|c| c.page <= page).unwrap_or(0)
+                    };
+                    self.toc_y =
+                        (i as i32 * self.d(36) - self.area().h / 3).clamp(0, self.toc_max())
+                }
+            }
+            Go if self.book.is_some() => self.panel(Panel::Page),
+            Find if self.book.is_some() => self.panel(Panel::Search),
+            Jump(i) | Select(i) => self.change(|v| v.go(i)),
+            Prev => self.change(|v| v.go(v.current().saturating_sub(1))),
+            Next => self.change(|v| v.go(v.current() + 1)),
+            Minus => self.zoom(1. / 1.15, Option::None),
+            Plus => self.zoom(1.15, Option::None),
+            FitPage => self.change(|v| v.zoom_at(Zoom::Page, Option::None)),
+            FitWidth => self.change(|v| v.zoom_at(Zoom::Width, Option::None)),
+            Actual => self.change(|v| v.zoom_at(Zoom::Percent(100.), Option::None)),
+            Rotate => self.change(View::rotate),
+            _ => (),
+        }
+    }
+    pub fn wheel(&mut self, x: i32, y: i32, lines: f64, horizontal: bool, zoom: bool) {
+        let delta = (lines * 42. * self.scale).round() as i32;
+        if self.book.is_none() {
+            self.home_y = (self.home_y + delta).clamp(0, self.scroll_max());
+        } else if x >= 0 && x < self.side() {
+            self.toc_y = (self.toc_y + delta).clamp(0, self.toc_max());
+        } else if self.is_epub() && !horizontal {
+            self.wheel_delta += lines;
+            let steps = (self.wheel_delta / 3.).trunc() as i32;
+            self.wheel_delta -= steps as f64 * 3.;
+            if steps != 0 {
+                if zoom {
+                    self.zoom(if steps < 0 { 1.1 } else { 0.9 }, None)
+                } else {
+                    self.change(|v| v.go((v.current() as i32 + steps).max(0) as usize))
+                }
+            }
+        } else if zoom {
+            self.zoom(
+                1.12f64.powf(-lines / 3.),
+                self.area().contains(x, y).then_some((x, y)),
+            )
+        } else {
+            self.change(|v| {
+                if horizontal {
+                    v.scroll(v.y, v.pan + delta)
+                } else {
+                    v.scroll(v.y + delta as i64, v.pan)
+                }
+            })
+        }
+    }
+}

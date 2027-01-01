@@ -1,0 +1,393 @@
+//! Small vector controls. PDF pixels and UI share one top-down DIB. The host
+//! draws labels using the installed UI font including native CJK fallback.
+use crate::{
+    app::{Action, App},
+    view::{Box2, bx},
+};
+use hayro::kurbo::{BezPath, PathEl};
+use tiny_skia::{
+    BlendMode, Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern,
+    PixmapMut, PixmapRef, SpreadMode, Stroke, Transform,
+};
+#[derive(Copy, Clone)]
+pub struct Palette {
+    pub bg: u32,
+    pub surface: u32,
+    pub paper: u32,
+    pub fg: u32,
+    pub sub: u32,
+    pub line: u32,
+    pub accent: u32,
+    pub soft: u32,
+    pub hover: u32,
+    pub warn: u32,
+    pub hero: u32,
+    pub rail: u32,
+}
+pub const PRIMARY: u32 = 0x245db8;
+pub fn colors(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: 0x171b22,
+            surface: 0x202630,
+            paper: 0x131618,
+            fg: 0xf2f6fc,
+            sub: 0xb5c2d5,
+            line: 0x353f50,
+            accent: 0x9ec6ff,
+            soft: 0x2c4870,
+            hover: 0x2b3647,
+            warn: 0xff9689,
+            hero: 0x243955,
+            rail: 0x536078,
+        }
+    } else {
+        Palette {
+            bg: 0xf6f8fc,
+            surface: 0xffffff,
+            paper: 0xe8ecee,
+            fg: 0x192b44,
+            sub: 0x596b83,
+            line: 0xdfe6f0,
+            accent: 0x2354a0,
+            soft: 0xdae8ff,
+            hover: 0xe9eff8,
+            warn: 0xb64239,
+            hero: 0xe7f0ff,
+            rail: 0xb5c1d1,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+pub struct Label {
+    pub rect: Box2,
+    pub text: String,
+    pub size: i32,
+    pub bold: bool,
+    pub color: u32,
+    pub align: Align,
+}
+#[derive(Default)]
+pub struct Layout {
+    pub labels: Vec<Label>,
+    pub zones: Vec<(Box2, Action)>,
+    pub edit: Box2,
+}
+impl Layout {
+    pub fn at(&self, x: i32, y: i32) -> Action {
+        self.zones
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|a| a.1)
+            .unwrap_or_default()
+    }
+    pub fn rect(&self, a: Action) -> Box2 {
+        self.zones
+            .iter()
+            .find(|(_, v)| *v == a)
+            .map(|k| k.0)
+            .unwrap_or_default()
+    }
+    pub fn clear_band(&mut self, b: Box2) {
+        self.labels.retain(|l| l.rect.intersect(b).h == 0);
+        self.zones
+            .retain(|(r, _)| r.intersect(b).h == 0 || r.h > b.h * 2);
+    }
+}
+pub struct PaintUi<'a> {
+    pub a: &'a App,
+    pub palette: Palette,
+    pub layout: Layout,
+    pub pix: PixmapMut<'a>,
+}
+fn color(c: u32, alpha: u8) -> Color {
+    Color::from_rgba8(c as u8, (c >> 8) as u8, (c >> 16) as u8, alpha)
+}
+fn ink(c: u32, alpha: u8) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(color(c, alpha));
+    p
+}
+impl<'a> PaintUi<'a> {
+    pub fn new(a: &'a App, buf: &'a mut [u8]) -> Self {
+        Self {
+            a,
+            palette: colors(a.dark),
+            layout: Layout::default(),
+            pix: PixmapMut::from_bytes(buf, a.w as u32, a.h as u32).unwrap(),
+        }
+    }
+    pub fn d(&self, n: i32) -> i32 {
+        self.a.d(n)
+    }
+    pub fn text(
+        &mut self,
+        r: Box2,
+        s: impl Into<String>,
+        size: i32,
+        bold: bool,
+        c: u32,
+        align: Align,
+    ) {
+        if r.w > 1 && r.h > 1 {
+            self.layout.labels.push(Label {
+                rect: r,
+                text: s.into(),
+                size: self.d(size),
+                bold,
+                color: c,
+                align,
+            })
+        }
+    }
+    pub fn zone(&mut self, r: Box2, a: Action) {
+        self.layout.zones.push((r, a))
+    }
+    // Sample the cached page directly into the visible rectangle while the
+    // worker rasterizes the new zoom. Both buffers are opaque BGRA.
+    pub fn preview(&mut self, page: Box2, viewport: Box2, image: &hayro::vello_cpu::Pixmap) {
+        let clip = page.intersect(viewport);
+        let Some(rect) =
+            tiny_skia::Rect::from_xywh(clip.x as f32, clip.y as f32, clip.w as f32, clip.h as f32)
+        else {
+            return;
+        };
+        let Some(src) = PixmapRef::from_bytes(
+            image.data_as_u8_slice(),
+            image.width().into(),
+            image.height().into(),
+        ) else {
+            return;
+        };
+        let transform = Transform::from_scale(
+            page.w as f32 / src.width() as f32,
+            page.h as f32 / src.height() as f32,
+        )
+        .post_translate(page.x as f32, page.y as f32);
+        let paint = Paint {
+            shader: Pattern::new(src, SpreadMode::Pad, FilterQuality::Bilinear, 1., transform),
+            blend_mode: BlendMode::Source,
+            anti_alias: false,
+            ..Paint::default()
+        };
+        self.pix
+            .fill_rect(rect, &paint, Transform::identity(), None);
+    }
+    pub fn rect(&mut self, r: Box2, c: u32) {
+        self.wash(r, c, 255)
+    }
+    pub fn wash(&mut self, r: Box2, c: u32, alpha: u8) {
+        if let Some(rect) =
+            tiny_skia::Rect::from_xywh(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
+        {
+            let mut p = ink(c, alpha);
+            p.anti_alias = false;
+            self.pix.fill_rect(rect, &p, Transform::identity(), None);
+        }
+    }
+    pub fn rounded(&mut self, rect: Box2, radius: i32, c: u32) {
+        if rect.w < 1 || rect.h < 1 {
+            return;
+        }
+        let (x, y, x2, y2) = (
+            rect.x as f32,
+            rect.y as f32,
+            rect.right() as f32,
+            rect.bottom() as f32,
+        );
+        let r = (self.d(radius) as f32)
+            .min((x2 - x) * 0.5)
+            .min((y2 - y) * 0.5);
+        let k = r * 0.448;
+        let mut b = PathBuilder::new();
+        b.move_to(x + r, y);
+        b.line_to(x2 - r, y);
+        b.cubic_to(x2 - k, y, x2, y + k, x2, y + r);
+        b.line_to(x2, y2 - r);
+        b.cubic_to(x2, y2 - k, x2 - k, y2, x2 - r, y2);
+        b.line_to(x + r, y2);
+        b.cubic_to(x + k, y2, x, y2 - k, x, y2 - r);
+        b.line_to(x, y + r);
+        b.cubic_to(x, y + k, x + k, y, x + r, y);
+        b.close();
+        if let Some(p) = b.finish() {
+            self.pix.fill_path(
+                &p,
+                &ink(c, 255),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            )
+        }
+    }
+    pub fn vector(&mut self, svg: &str, r: Box2, unit: f32, c: u32, stroke: f32) {
+        let Ok(v) = BezPath::from_svg(svg) else {
+            return;
+        };
+        let mut p = PathBuilder::new();
+        for el in v.elements() {
+            match el {
+                PathEl::MoveTo(a) => p.move_to(a.x as f32, a.y as f32),
+                PathEl::LineTo(a) => p.line_to(a.x as f32, a.y as f32),
+                PathEl::QuadTo(a, b) => p.quad_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32),
+                PathEl::CurveTo(a, b, d) => p.cubic_to(
+                    a.x as f32, a.y as f32, b.x as f32, b.y as f32, d.x as f32, d.y as f32,
+                ),
+                PathEl::ClosePath => p.close(),
+            }
+        }
+        let Some(p) = p.finish() else { return };
+        let t = Transform::from_row(
+            r.w as f32 / unit,
+            0.,
+            0.,
+            r.h as f32 / unit,
+            r.x as f32,
+            r.y as f32,
+        );
+        if stroke > 0. {
+            self.pix.stroke_path(
+                &p,
+                &ink(c, 255),
+                &Stroke {
+                    width: stroke,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                },
+                t,
+                None,
+            )
+        } else {
+            self.pix
+                .fill_path(&p, &ink(c, 255), FillRule::Winding, t, None)
+        }
+    }
+    pub fn logo(&mut self, r: Box2) {
+        static LOGO: std::sync::OnceLock<tiny_skia::Pixmap> = std::sync::OnceLock::new();
+        let image = LOGO.get_or_init(|| {
+            crate::epub::decode_image(include_bytes!("../assets/logo.png")).expect("embedded icon")
+        });
+        let scale = r.w as f32 / image.width() as f32;
+        let paint = tiny_skia::PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..Default::default()
+        };
+        self.pix.draw_pixmap(
+            0,
+            0,
+            image.as_ref(),
+            &paint,
+            Transform::from_scale(scale, scale).post_translate(r.x as f32, r.y as f32),
+            None,
+        );
+    }
+    pub fn landscape(&mut self, r: Box2) {
+        // Pocket-book cover, with a valley, a winding river and a ribbon.
+        for (path, col) in [
+            ("M17 11 L83 4 L92 85 L25 92 Z", 0xa2bce6),
+            ("M19 13 L81 7 L89 83 L26 89 Z", 0xfbfdf7),
+            (
+                "M10 12 Q10 8 15 8 H79 Q83 8 83 12 V89 Q83 93 79 93 H15 Q10 93 10 89 Z",
+                0x1b478b,
+            ),
+            ("M15 8 H79 Q83 8 83 12 V89 Q83 93 79 93 H15 Z", 0x336cc2),
+            ("M22 85 V44 C22 5 76 5 76 44 V85 Z", 0xffedcc),
+            ("M49 35 C49 46 66 46 66 35 C66 24 49 24 49 35 Z", 0xf28e51),
+            ("M22 57 L38 38 L52 51 L64 43 L76 53 V85 H22 Z", 0xa8caee),
+            ("M22 48 L32 52 L49 65 L76 47 V85 H22 Z", 0x588ad1),
+            ("M22 62 Q42 77 76 60 V85 H22 Z", 0x1e4c92),
+            (
+                "M22 62 C48 66 63 67 51 71 C42 75 51 76 66 85 H44 C27 74 65 71 42 67 Z",
+                0xf9eac3,
+            ),
+            ("M26 5 H35 V37 L30 32 L26 37 Z", 0xf9aa63),
+            ("M12 11 H14 V89 H12 Z", 0x508cde),
+        ] {
+            self.vector(path, r, 100., col, 0.)
+        }
+        self.vector(
+            "M41 28 q3 -1 5 2 q2 -3 5 -3 M54 21 q2 0 3 1 q2 -2 4 -2",
+            r,
+            100.,
+            0x254773,
+            1.,
+        );
+    }
+    pub fn icon(&mut self, r: Box2, action: Action, c: u32, size: i32) {
+        use Action::*;
+        let s = self.d(size);
+        let r = bx(r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s, s);
+        let path = match action {
+            Open => {
+                "M3 18 V5 Q3 4 4 4 H9 L12 7 H19 Q21 7 21 9 V10 M3 19 L5.5 11 H22 L19.5 19 Q19 20 18 20 H4 Q3 20 3 19Z"
+            }
+            History => "M3 4 V10 H9 M3.5 10 C6 0 21 1 21 12 C21 22 8 24 4 16 M12 7 V12 L15.5 14.5",
+            Sidebar => {
+                "M4 3.5 H20 Q21 3.5 21 5 V19 Q21 20.5 19.5 20.5 H4 Q3 20.5 3 19 V5 Q3 3.5 4 3.5 Z M9 4 V20"
+            }
+            Prev => "M6 15 L12 9 L18 15",
+            Next => "M6 9 L12 15 L18 9",
+            Plus => "M5 12 H19 M12 5 V19",
+            Minus => "M5 12 H19",
+            TextMode => {
+                "M6 5 H4 V19 H6 M18 5 H20 V19 H18 M9 3 Q12 3 12 6 Q12 3 15 3 M12 6 V18 M9 21 Q12 21 12 18 Q12 21 15 21"
+            }
+            Find => "M17.5 10.5 A7 7 0 1 1 3.5 10.5 A7 7 0 1 1 17.5 10.5 M15.8 15.8 L21 21",
+            Rotate => "M20 4 V10 H14 M20 9 A8.5 8.5 0 1 0 20 15",
+            FitWidth => "M3 5 V19 M21 5 V19 M6 12 H18 M9 9 L6 12 L9 15 M15 9 L18 12 L15 15",
+            FitPage => "M5 3 H15 L19 7 V21 H5 Z M14 3 V8 H19 M9 12 H15 M9 16 H15",
+            Full => "M4 9 V4 H9 M15 4 H20 V9 M20 15 V20 H15 M9 20 H4 V15",
+            Theme if self.a.dark => {
+                "M16.5 12 A4.5 4.5 0 1 1 7.5 12 A4.5 4.5 0 1 1 16.5 12 M12 2 V4 M12 20 V22 M2 12 H4 M20 12 H22 M5 5 L6.5 6.5 M17.5 17.5 L19 19 M5 19 L6.5 17.5 M17.5 6.5 L19 5"
+            }
+            Theme => "M21 13 A9 9 0 1 1 11 3 C8 10 14 16 21 13 Z",
+            Help => {
+                "M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 M9.5 9 C10 6 15 6 15 9 C15 11 12 11.5 12 13.5 M12 16.8 v0.1"
+            }
+            Submit => "M4 12 H20 M14 6 L20 12 L14 18",
+            Backward => "M4 12 H20 M10 6 L4 12 L10 18",
+            _ => "M6 6 L18 18 M6 18 L18 6",
+        };
+        self.vector(path, r, 24., c, 1.85)
+    }
+    pub fn button(&mut self, r: Box2, act: Action, on: bool) {
+        let c = self.palette;
+        if on || self.a.hover == act {
+            self.rounded(r.grow(-self.d(1)), 7, if on { c.soft } else { c.hover })
+        }
+        self.icon(r, act, if on { c.accent } else { c.fg }, 20);
+        self.zone(r, act)
+    }
+    pub fn solid(&mut self, r: Box2, act: Action, s: &str) {
+        let hover = self.a.hover == act;
+        let clear = matches!(act, Action::Confirm);
+        let open = matches!(act, Action::Open);
+        let col = match (clear, hover) {
+            (true, true) => 0x9e3834,
+            (true, false) => 0xba493e,
+            (false, true) => 0x1b4d9c,
+            _ => PRIMARY,
+        };
+        self.rounded(r, 9, col);
+        let mut t = r;
+        if open {
+            self.icon(
+                bx(r.x + self.d(12), r.y, self.d(22), r.h),
+                act,
+                0xffffff,
+                20,
+            );
+            t.x += self.d(24);
+            t.w -= self.d(22);
+        }
+        self.text(t, s, 14, true, 0xffffff, Align::Center);
+        self.zone(r, act)
+    }
+}

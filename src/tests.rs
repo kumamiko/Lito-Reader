@@ -1,0 +1,1290 @@
+use super::{app::*, history::*, view::*};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+pub struct Temp(pub PathBuf);
+impl Temp {
+    pub fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "lito-reader-tests-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        Self(d)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+// A real PDF with nested outline destinations, a coloured square and Helvetica.
+pub fn sample(n: usize) -> Vec<u8> {
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".into(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {n} >>",
+            (0..n)
+                .map(|i| format!("{} 0 R", i * 2 + 6))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>".into(),
+        format!(
+            "<< /Title <FEFF7B2C4E007AE0> /Parent 4 0 R /Dest [{} 0 R /Fit] >>",
+            if n > 1 { 8 } else { 6 }
+        ),
+    ];
+    for i in 0..n {
+        let data = format!(
+            "0.1 0.4 0.3 rg 24 660 300 44 re f 0 0 0 rg BT /F1 26 Tf 26 600 Td (Paper {:05}) Tj ET",
+            i + 1
+        );
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 540 740] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",i*2+7));
+        objs.push(format!(
+            "<< /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        ));
+    }
+    make_pdf(&objs)
+}
+fn make_pdf(objs: &[String]) -> Vec<u8> {
+    let mut s = "%PDF-1.7\n".to_string();
+    let mut x = format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1);
+    for (i, body) in objs.iter().enumerate() {
+        x += &format!("{:010} 00000 n \n", s.len());
+        s += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+    }
+    s += &format!(
+        "{x}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objs.len() + 1,
+        s.len()
+    );
+    s.into_bytes()
+}
+// A black/white bitmap deliberately omitting PDF's optional /Interpolate flag.
+fn bitmap_pdf(width: usize, height: usize, cells: &[u8]) -> Vec<u8> {
+    assert_eq!(width * height, cells.len());
+    let mut hex = cells.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    hex.push('>');
+    let draw = format!("q {width} 0 0 {height} 0 0 cm /Im Do Q");
+    make_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()),
+        format!(
+            "<< /Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width {width} /Height {height} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}\nendstream",
+            hex.len()
+        ),
+    ])
+}
+pub fn wait(a: &mut App) {
+    let start = Instant::now();
+    loop {
+        a.poll();
+        if a.opening.is_none()
+            && a.book.as_ref().is_none_or(|b| {
+                b.requested.is_none()
+                    && !b.finding
+                    && b.selection.as_ref().is_none_or(|s| s.idle())
+                    && b.tiles.iter().all(|k| b.cache.iter().any(|(t, _)| k == t))
+            })
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "worker timed out"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+#[test]
+fn enlarged_pdf_image_blends_edges_even_without_interpolate() {
+    let d = Temp::new();
+    let file = d.0.join("scan.pdf");
+    let cells: Vec<u8> = (0..32 * 32)
+        .map(|n| if n % 32 > n / 32 { 255 } else { 0 })
+        .collect();
+    fs::write(&file, bitmap_pdf(32, 32, &cells)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.resize(208, 300, 1.);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    let (t, img) = b.cache.front().unwrap();
+    assert_eq!((t.w, t.h), (160, 160));
+    let row = &img.as_ref().unwrap().data_as_u8_slice()[80 * 160 * 4..81 * 160 * 4];
+    let luma: Vec<_> = row.chunks_exact(4).map(|p| p[0]).collect();
+    assert_eq!((luma[10], luma[150]), (0, 255));
+    assert!(
+        luma[70..90]
+            .iter()
+            .filter(|&&v| (5..250).contains(&v))
+            .count()
+            >= 3
+    );
+    assert!(luma.windows(2).all(|p| p[0] <= p[1]));
+}
+#[test]
+fn zoom_preview_interpolates_and_clips_to_viewport() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.resize(20, 10, 1.);
+    let mut buf = vec![17; 20 * 10 * 4];
+    let mut image = hayro::vello_cpu::Pixmap::new(2, 1);
+    image
+        .data_as_u8_slice_mut()
+        .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255]);
+    let mut p = crate::draw::PaintUi::new(&a, &mut buf);
+    p.preview(bx(-2, 0, 20, 10), bx(2, 2, 14, 6), &image);
+    let at = |x: usize, y: usize| buf[(20 * y + x) * 4];
+    assert_eq!((at(1, 5), at(16, 5), at(8, 1), at(8, 8)), (17, 17, 17, 17));
+    assert_eq!((at(2, 5), at(15, 5)), (0, 255));
+    assert!(at(7, 5) > 95 && at(7, 5) < 128 && at(8, 5) > 128 && at(8, 5) < 160);
+}
+#[test]
+fn help_labels_match_bindings_and_toggle_on_home_screen() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.resize(524, 390, 1.);
+    let mut buf = vec![0; (a.w * a.h * 4) as usize];
+    let home = crate::ui::render(&a, &mut buf);
+    assert!(home.labels.iter().any(|l| l.text.contains("Ctrl + /")));
+    a.act(Action::Help);
+    assert_eq!(a.panel, Panel::Help);
+    let layout = crate::ui::render(&a, &mut buf);
+    for expected in ["Ctrl + /", "F11 或 Alt + Enter", "Esc"] {
+        let label = layout.labels.iter().find(|l| l.text == expected).unwrap();
+        assert!(label.rect.h >= label.size && label.rect.bottom() <= a.h);
+    }
+    a.act(Action::Help);
+    assert_eq!(a.panel, Panel::None);
+}
+#[test]
+fn zoom_bindings_have_their_own_rows_at_small_window_sizes() {
+    use crate::draw::Align;
+    let dir = Temp::new();
+    let mut a = App::new(dir.0.join("history.json"), false);
+    a.act(Action::Help);
+    for scale in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+        for (width, height) in [(524, 350), (536, 416), (720, 540)] {
+            a.resize(
+                (width as f64 * scale) as i32,
+                (height as f64 * scale) as i32,
+                scale,
+            );
+            let mut buf = vec![0; (a.w * a.h * 4) as usize];
+            let layout = crate::ui::render(&a, &mut buf);
+            let mut last_bottom = 0;
+            for key in layout.labels.iter().filter(|l| l.align == Align::Right) {
+                let row = key.rect;
+                let left = layout
+                    .labels
+                    .iter()
+                    .find(|l| l.align == Align::Left && l.rect.y == row.y)
+                    .unwrap();
+                assert!(left.rect.right() + a.d(10) <= row.x);
+                assert!(row.y >= last_bottom && row.bottom() <= a.h && row.right() <= a.w);
+                assert!(row.h >= key.size + a.d(4) && row.w >= a.d(200));
+                last_bottom = row.bottom();
+            }
+            let mut y = -1;
+            for (label, key) in [
+                ("适合整页", "Ctrl + 0"),
+                ("实际大小（100%）", "Ctrl + 1"),
+                ("适合宽度", "Ctrl + 2"),
+            ] {
+                let find = |s: &str| layout.labels.iter().find(|l| l.text == s).unwrap().rect;
+                let r = find(key);
+                assert!(r.y > y);
+                assert_eq!(r.y, find(label).y);
+                y = r.y;
+            }
+        }
+    }
+}
+#[test]
+fn tab_reclaims_space_and_restores_sidebar_and_position() {
+    let d = Temp::new();
+    let file = d.0.join("book.pdf");
+    fs::write(&file, sample(7)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.act(Action::ToggleControls);
+    assert!(!a.controls_hidden);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    a.act(Action::Sidebar);
+    a.act(Action::Jump(2));
+    a.wheel(500, 300, 3., false, false);
+    let area = a.area();
+    let before = a.book.as_ref().unwrap().view.position();
+    assert!(area.x > 0 && area.y > 0 && area.bottom() < a.h);
+    let mut buf = vec![0; (a.w * a.h * 4) as usize];
+    a.act(Action::ToggleControls);
+    assert_eq!(a.area(), bx(0, 0, 1024, 788));
+    assert_eq!(a.book.as_ref().unwrap().view.area, a.area());
+    let layout = crate::ui::render(&a, &mut buf);
+    assert_eq!(layout.zones, vec![(a.area(), Action::Canvas)]);
+    a.act(Action::ToggleControls);
+    assert_eq!(a.area(), area);
+    let after = a.book.as_ref().unwrap().view.position();
+    assert_eq!(before.page, after.page);
+    assert!((before.in_page - after.in_page).abs() < 0.001);
+    let layout = crate::ui::render(&a, &mut buf);
+    for action in [
+        Action::Progress,
+        Action::Select(0),
+        Action::Open,
+        Action::Track,
+    ] {
+        assert!(layout.rect(action).w > 0, "{action:?}");
+    }
+    a.act(Action::Help);
+    assert!(
+        crate::ui::render(&a, &mut buf)
+            .labels
+            .iter()
+            .any(|l| l.text == "Tab")
+    );
+    a.act(Action::Cancel);
+    a.set_fullscreen(true);
+    a.resize(1920, 1080, 1.);
+    assert!(a.controls_hidden);
+    a.act(Action::ToggleControls);
+    assert!(a.full && !a.controls_hidden);
+    a.set_fullscreen(false);
+    a.resize(1024, 788, 1.);
+    assert_eq!(a.area(), area);
+    a.act(Action::ToggleControls);
+    a.set_fullscreen(true);
+    a.act(Action::ToggleControls);
+    a.set_fullscreen(false);
+    a.relayout();
+    assert!(a.controls_hidden && !a.full);
+    a.act(Action::Sidebar);
+    assert!(a.side() > 0);
+    a.act(Action::ToggleControls);
+    a.act(Action::History);
+    assert!(!a.controls_hidden && a.status() > 0 && a.bar() > 0);
+}
+#[test]
+fn zoom_point() {
+    let mut v = View::new(
+        vec![(400., 600.); 12],
+        bx(0, 50, 960, 700),
+        1.,
+        Default::default(),
+    );
+    v.go(7);
+    let before = v.rect(7);
+    v.zoom_at(Zoom::Percent(334.), Some((380, 200)));
+    let after = v.rect(7);
+    assert!(
+        ((380 - before.x) as f64 / before.w as f64 - (380 - after.x) as f64 / after.w as f64).abs()
+            < 0.002
+    );
+    assert!(
+        ((200 - before.y) as f64 / before.h as f64 - (200 - after.y) as f64 / after.h as f64).abs()
+            < 0.002
+    );
+    for t in v.tiles() {
+        assert!(t.bytes() <= 8_800_000)
+    }
+}
+#[test]
+fn history_merge_and_remove() {
+    let tmp = Temp::new();
+    let p = tmp.0.join("history.json");
+    let mut a = Library::new(p.clone());
+    let mut b = Library::new(p.clone());
+    for (lib, file) in [(&mut a, "书a.pdf"), (&mut b, "书b.pdf")] {
+        lib.edit(Change::Book(Entry {
+            path: file.into(),
+            ..Default::default()
+        }));
+        lib.flush().unwrap()
+    }
+    assert_eq!(b.data.recent.len(), 2);
+    a.edit(Change::Remove("书a.pdf".into()));
+    a.flush().unwrap();
+    assert_eq!(a.data.recent.len(), 1);
+    b.edit(Change::Clear);
+    b.flush().unwrap();
+    assert!(History::read(&p).unwrap().recent.is_empty());
+    fs::write(&p, b"bad history").unwrap();
+    a.edit(Change::Clear);
+    assert!(a.flush().is_err());
+    assert_eq!(fs::read(&p).unwrap(), b"bad history");
+    let mut missing = Library::new(tmp.0.join("missing/history.json"));
+    missing.edit(Change::Clear);
+    assert!(missing.flush().is_err())
+}
+#[test]
+fn window_placement() {
+    let tmp = Temp::new();
+    let p = tmp.0.join("config.json");
+    let c = Config {
+        x: -1600,
+        y: 112,
+        width: 930,
+        height: 766,
+        dpi: 96,
+        maximized: true,
+        dark: true,
+        ..Default::default()
+    };
+    atomic(&p, &c).unwrap();
+    let c2 = Config::read(&p);
+    assert_eq!(c, c2);
+    assert_eq!(
+        c.place(bx(-1920, 0, 1920, 1040), 96),
+        bx(-1600, 112, 930, 766)
+    );
+    let r = c.place(bx(0, 0, 1600, 860), 120);
+    assert!(r.x >= -10 && r.bottom() <= 870 && r.w == 1163);
+}
+#[test]
+fn rendered_history_roundtrip() {
+    let d = Temp::new();
+    let file = d.0.join("中文 读本.pdf");
+    let json = d.0.join("history.json");
+    let pdf = sample(48);
+    fs::write(&file, &pdf).unwrap();
+    let mut a = App::new(json.clone(), false);
+    a.open(file.clone(), String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.toc[0].title, "第一章");
+    assert_eq!(b.toc[0].page, 1);
+    let pixels = b
+        .cache
+        .front()
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap()
+        .data_as_u8_slice();
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|b| b[1] > 90 && b[2] < 54 && b[1] < 135)
+    );
+    a.act(Action::Find);
+    a.search("PAPER 00038".into(), false);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.hit.as_ref().unwrap().page, 37);
+    let r = b.hit_rects()[0];
+    assert!(r.w > 90 && r.h > 14 && r.y >= b.view.area.y, "{r:?}");
+    a.act(Action::Cancel);
+    a.act(Action::Jump(17));
+    a.act(Action::Plus);
+    a.wheel(500, 380, 6., false, false);
+    wait(&mut a);
+    let pos = a.book.as_ref().unwrap().view.position();
+    assert_eq!(pos.page, 18);
+    assert!(pos.in_page > 0.06);
+    a.save();
+    drop(a);
+    let mut a = App::new(json, false);
+    a.resize(870, 670, 1.5);
+    a.open(file.clone(), String::new(), || {});
+    wait(&mut a);
+    let new = a.book.as_ref().unwrap().view.position();
+    assert_eq!(pos.page, new.page);
+    assert!((new.in_page - pos.in_page).abs() < 0.001);
+    assert_eq!(new.zoom, pos.zoom);
+    a.act(Action::Rotate);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.rot, 1);
+    a.act(Action::History);
+    assert_eq!(a.lib.data.recent.len(), 1);
+    a.act(Action::Remove(0));
+    assert_eq!(a.lib.data.recent.len(), 0);
+    assert_eq!(fs::read(&file).unwrap(), pdf);
+}
+#[test]
+fn rapid_seek_bounded_cache() {
+    let d = Temp::new();
+    let file = d.0.join("long.pdf");
+    fs::write(&file, sample(1000)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    a.act(Action::FitPage);
+    for i in (0..1000).step_by(51) {
+        a.act(Action::Jump(i));
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().used <= CACHE);
+    }
+    for i in 0..450 {
+        a.act(Action::Jump(i * 2));
+    }
+    a.act(Action::Jump(999));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.view.progress(), 100.);
+    assert!(b.used <= CACHE);
+    assert!(b.cache.iter().all(|t| t.1.is_some()));
+}
+#[test]
+fn invalid_pdf_not_recorded() {
+    let d = Temp::new();
+    let bad = d.0.join("invalid.pdf");
+    let mut a = App::new(d.0.join("history.json"), false);
+    for _ in 0..2 {
+        a.open(bad.clone(), String::new(), || {});
+        wait(&mut a);
+        assert!(a.book.is_none() && !a.notice.is_empty());
+        a.save();
+        assert!(a.lib.data.recent.is_empty());
+        fs::write(&bad, b"no PDF").unwrap();
+    }
+}
+#[test]
+fn stale_zoom_and_last_page_offset() {
+    let tmp = Temp::new();
+    let file = tmp.0.join("rapid.pdf");
+    fs::write(&file, sample(7)).unwrap();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    a.open(file.clone(), String::new(), || {});
+    wait(&mut a);
+    for _ in 0..30 {
+        a.act(Action::FitPage);
+        a.change(|v| v.zoom_at(Zoom::Percent(600.), Some((512, 328))));
+        a.act(Action::FitWidth);
+    }
+    wait(&mut a);
+    a.act(Action::Jump(6));
+    a.change(|v| v.scroll(v.max_y - 28, 0));
+    wait(&mut a);
+    let old = a.book.as_ref().unwrap().view.y;
+    a.act(Action::History);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    let new = &a.book.as_ref().unwrap().view;
+    assert_eq!(old, new.y);
+    assert!(new.progress() < 100.);
+}
+#[test]
+fn same_filename_in_distinct_folders() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    let mut files = Vec::new();
+    for (i, folder) in ["第一册", "第二册"].iter().enumerate() {
+        let p = tmp.0.join(folder);
+        fs::create_dir(&p).unwrap();
+        let path = p.join("book.pdf");
+        fs::write(&path, sample(15)).unwrap();
+        a.open(path.clone(), String::new(), || {});
+        wait(&mut a);
+        a.act(Action::Jump(5 + i));
+        files.push(path);
+    }
+    a.act(Action::History);
+    for (i, path) in files.into_iter().enumerate() {
+        assert_eq!(a.lib.data.find(&path).unwrap().position.page, 6 + i);
+    }
+    a.act(Action::Clear);
+    a.act(Action::Cancel);
+    assert_eq!(a.lib.data.recent.len(), 2);
+    a.act(Action::Clear);
+    a.act(Action::Confirm);
+    assert_eq!(a.lib.data.recent.len(), 0);
+    assert!(
+        History::read(&tmp.0.join("history.json"))
+            .unwrap()
+            .recent
+            .is_empty()
+    )
+}
+#[test]
+fn recycling_document_at_zoom() {
+    let tmp = Temp::new();
+    let path = tmp.0.join("test.pdf");
+    fs::write(&path, sample(8)).unwrap();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    a.open(path, String::new(), || {});
+    wait(&mut a);
+    a.change(|v| v.zoom_at(Zoom::Percent(640.), None));
+    wait(&mut a);
+    for i in 0..14 {
+        a.change(|v| v.scroll((i % 7) * 999, (i as i32 % 2) * 1000 - 500));
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(b.cache.iter().all(|t| t.1.is_some()));
+        assert!(b.used <= CACHE.max(b.tiles.iter().map(|k| k.bytes()).sum()));
+    }
+}
+#[test]
+fn config_preserves_foreign_json() {
+    let tmp = Temp::new();
+    let p = tmp.0.join("config.json");
+    let cfg = Config::default();
+    cfg.write(&p).unwrap();
+    for original in [b"{".as_slice(), br#"{"application":"other"}"#.as_slice()] {
+        fs::write(&p, original).unwrap();
+        assert!(cfg.write(&p).is_err());
+        assert_eq!(fs::read(&p).unwrap(), original)
+    }
+}
+#[test]
+fn control_layout() {
+    let d = Temp::new();
+    let file = d.0.join("book.pdf");
+    fs::write(&file, sample(2)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    for (width, dpi) in [(524, 1.), (620, 1.25), (720, 1.5), (940, 1.75), (1080, 2.)] {
+        a.resize((width as f64 * dpi) as i32, (465. * dpi) as i32, dpi);
+        let mut img = vec![0; (a.w * a.h * 4) as usize];
+        let layout = crate::ui::render(&a, &mut img);
+        for act in [
+            Action::Go,
+            Action::Open,
+            Action::Find,
+            Action::TextMode,
+            Action::History,
+            Action::Full,
+            Action::FitWidth,
+            Action::FitPage,
+            Action::Sidebar,
+            Action::Plus,
+            Action::Minus,
+        ] {
+            let r = layout.rect(act);
+            assert!(r.w > 0 && r.right() <= a.w);
+            assert_eq!(act, layout.at(r.x + r.w / 2, r.y + r.h / 2))
+        }
+    }
+}
+#[test]
+fn search_forward_and_back() {
+    let d = Temp::new();
+    let file = d.0.join("book.pdf");
+    fs::write(&file, sample(4)).unwrap();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    a.act(Action::Find);
+    for (dir, i) in [(false, 0), (false, 1), (true, 0), (true, 3), (false, 0)] {
+        a.search("Paper".into(), dir);
+        wait(&mut a);
+        assert_eq!(a.book.as_ref().unwrap().hit.as_ref().unwrap().page, i);
+    }
+    a.search("missing".into(), false);
+    wait(&mut a);
+    assert!(a.book.as_ref().unwrap().hit.is_none());
+}
+#[test]
+fn check_extra_pdf_if_configured() {
+    let Some(file) = std::env::var_os("READER_TEST_PDF") else {
+        return;
+    };
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    a.open(file.into(), String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.cache.iter().all(|t| t.1.is_some()));
+    if let Ok(word) = std::env::var("READER_TEST_TEXT") {
+        a.act(Action::Find);
+        a.search(word, false);
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().hit.is_some());
+    }
+}
+
+// Positions below are expressed in the unrotated PDF page's top-left system.
+fn select_point(a: &mut App, i: usize, x: f64, y: f64, start: bool) {
+    let book = a.book.as_mut().unwrap();
+    let v = &book.view;
+    let r = v.rect(i);
+    let (u, v) = match v.rot {
+        0 => (x / v.dims[i].0, y / v.dims[i].1),
+        1 => (1. - y / v.dims[i].1, x / v.dims[i].0),
+        2 => (1. - x / v.dims[i].0, 1. - y / v.dims[i].1),
+        _ => (y / v.dims[i].1, 1. - x / v.dims[i].0),
+    };
+    book.select_at(
+        r.x + (u * r.w as f64).round() as i32,
+        r.y + (v * r.h as f64).round() as i32,
+        start,
+    );
+}
+fn selected(a: &mut App) -> Result<String, &'static str> {
+    a.book.as_mut().unwrap().copy_selection();
+    wait(a);
+    a.book
+        .as_mut()
+        .unwrap()
+        .selection
+        .as_mut()
+        .unwrap()
+        .take_copy()
+        .unwrap()
+}
+fn loaded(a: &mut App, path: PathBuf, pdf: Vec<u8>) {
+    fs::write(&path, &pdf).unwrap();
+    a.open(path, String::new(), || {});
+    wait(a);
+    assert!(a.book.as_ref().unwrap().selection.is_none());
+    a.act(Action::TextMode);
+}
+#[test]
+fn select_reverse_zoom_rotate_and_toggle() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    let file = d.0.join("selection.pdf");
+    loaded(&mut a, file.clone(), sample(1));
+    // Start while the worker may still be extracting text.
+    select_point(&mut a, 0, 225., 130., true);
+    select_point(&mut a, 0, 23., 130., false);
+    assert_eq!(selected(&mut a).unwrap(), "Paper 00001");
+    a.act(Action::FitPage);
+    a.act(Action::ToggleControls);
+    for rot in 0..4 {
+        a.resize(1150, 860, 1.25);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        let rects = b.selection.as_ref().unwrap().rects(&b.view);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rot % 2 == 0, rects[0].w > rects[0].h);
+        assert_eq!(selected(&mut a).unwrap(), "Paper 00001");
+        select_point(&mut a, 0, 25., 130., true);
+        select_point(&mut a, 0, 94., 130., false);
+        assert_eq!(selected(&mut a).unwrap(), "Paper");
+        select_point(&mut a, 0, 25., 130., true);
+        select_point(&mut a, 0, 224., 130., false);
+        a.act(Action::Rotate);
+    }
+    a.act(Action::TextMode);
+    assert!(a.book.as_ref().unwrap().selection.is_none());
+    assert_eq!(fs::read(file).unwrap(), sample(1));
+}
+#[test]
+fn selection_preserves_case_word_gaps_and_line_breaks() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    let draw = "BT /F1 18 Tf 32 235 Td (My  PDF) Tj 0 -32 Td [(Rust) -280 (Hayro)] TJ ET";
+    let pdf=make_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{draw}\nendstream",draw.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into()
+    ]);
+    loaded(&mut a, tmp.0.join("lines.pdf"), pdf);
+    wait(&mut a);
+    select_point(&mut a, 0, 30., 59., true);
+    select_point(&mut a, 0, 200., 92., false);
+    assert_eq!(selected(&mut a).unwrap(), "My  PDF\r\nRust Hayro");
+    let b = a.book.as_ref().unwrap();
+    let marks = b.selection.as_ref().unwrap().rects(&b.view);
+    assert_eq!(marks.len(), 2);
+    let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+    crate::ui::render(&a, &mut pixels);
+    let idx = ((marks[0].y + 1) * a.w + marks[0].x + 1) as usize * 4;
+    assert!(pixels[idx] > pixels[idx + 2]); // Blue highlight on white paper (BGRA).
+    select_point(&mut a, 0, 100., 90., true);
+    assert!(selected(&mut a).is_err());
+    a.act(Action::Find);
+    a.search("mypdf".into(), false);
+    wait(&mut a);
+    assert!(a.book.as_ref().unwrap().hit.is_some());
+}
+#[test]
+fn selection_crosses_offscreen_pages_and_cancels_safely() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    loaded(&mut a, tmp.0.join("range.pdf"), sample(8));
+    a.act(Action::Jump(4));
+    select_point(&mut a, 4, 209., 131., true);
+    a.act(Action::Jump(0));
+    select_point(&mut a, 0, 22., 131., false);
+    assert_eq!(
+        selected(&mut a).unwrap(),
+        "Paper 00001\r\nPaper 00002\r\nPaper 00003\r\nPaper 00004\r\nPaper 00005"
+    );
+    a.book.as_mut().unwrap().copy_selection();
+    a.act(Action::TextMode);
+    a.act(Action::TextMode);
+    wait(&mut a);
+    let s = a.book.as_mut().unwrap().selection.as_mut().unwrap();
+    assert!(s.take_copy().is_none() && !s.has_range());
+}
+#[test]
+fn image_only_pdf_has_no_copyable_text() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    loaded(&mut a, d.0.join("scan.pdf"), bitmap_pdf(8, 8, &[0; 64]));
+    select_point(&mut a, 0, 0., 0., true);
+    select_point(&mut a, 0, 7., 5., false);
+    assert!(selected(&mut a).is_err());
+    let b = a.book.as_ref().unwrap();
+    assert!(b.selection.as_ref().unwrap().rects(&b.view).is_empty());
+}
+
+pub fn epub_fixture(v3: bool) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    let mut writer = zip::ZipWriter::new(Cursor::new(vec![]));
+    let mut add = |name: &str, data: &[u8]| {
+        let method = if name == "mimetype" {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(method),
+            )
+            .unwrap();
+        writer.write_all(data).unwrap();
+    };
+    add("mimetype", b"application/epub+zip");
+    add("META-INF/container.xml",br#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#);
+    let nav = if v3 {
+        add("OEBPS/nav.xhtml",r#"<!DOCTYPE html><html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="Text/start.xhtml">第一章　海风</a><ol><li><a href="Text/start.xhtml#pier">码头</a></li></ol></li><li><a href="Text/end.xhtml">第二章　归途</a></li></ol></nav></body></html>"#.as_bytes());
+        r#"<item id="toc" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#
+    } else {
+        add("OEBPS/toc.ncx",r#"<!DOCTYPE ncx PUBLIC "ncx" "ncx.dtd"><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap><navPoint><navLabel><text>第一章　海风</text></navLabel><content src="Text/start.xhtml"/><navPoint><navLabel><text>码头</text></navLabel><content src="Text/start.xhtml#pier"/></navPoint></navPoint><navPoint><navLabel><text>第二章　归途</text></navLabel><content src="Text/end.xhtml"/></navPoint></navMap></ncx>"#.as_bytes());
+        r#"<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#
+    };
+    add("OEBPS/package.opf",format!(r#"<package xmlns="http://www.idpf.org/2007/opf" version="{}"><manifest>{nav}<item id="a" href="Text/start.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/end.xhtml" media-type="application/xhtml+xml"/><item id="img" href="Images/ill%20a.png" media-type="image/png"/></manifest><spine toc="toc"><itemref idref="a"/><itemref idref="b"/></spine></package>"#,if v3{"3.0"}else{"2.0"}).as_bytes());
+    let story = "<p>清晨六点，我沿着海岸走到旧码头。天还没有完全亮，卖咖啡的小店已经开了门。店主把纸杯递给我，指了指海上的一条白线。</p><p>“那是从岛上回来的第一班船。”他说。</p><p>潮水慢慢退去，木桩上露出一圈青苔。风里有盐和烘焙的香味，我在长椅上坐下，把昨天没有读完的书翻到折角的那一页。</p><p>船靠岸的时候，阳光刚好越过防波堤。一位穿浅蓝衬衫的老人推着自行车走过，后座绑着一只藤箱，箱盖上露出两片绿叶。</p>";
+    add("OEBPS/Text/start.xhtml",format!(r#"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title>海岸</title><style>unsearchable</style></head><body><h1>第一章　海风</h1>{}<h2 id="pier">码头</h2><p>Sea&nbsp;Breeze<br/>慢慢读。</p><img src="../Images/ill%20a.png"/></body></html>"#,story.repeat(12)).as_bytes());
+    add("OEBPS/Text/end.xhtml",r#"<html><body><h1>第二章　归途</h1><script>unsearchable</script><p>风停了，灯塔亮了。</p></body></html>"#.as_bytes());
+    // A known RGB swatch tests channel order without depending on the app artwork.
+    let mut swatch = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut swatch, 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[244, 126, 26].repeat(4)).unwrap();
+    }
+    add("OEBPS/Images/ill a.png", &swatch);
+    writer.finish().unwrap().into_inner()
+}
+#[test]
+fn epub2_and_3_toc_spine_images_and_search() {
+    for modern in [false, true] {
+        let tmp = Temp::new();
+        let mut a = App::new(tmp.0.join("history.json"), false);
+        let file = tmp.0.join("航海.EpUb");
+        let bytes = epub_fixture(modern);
+        fs::write(&file, &bytes).unwrap();
+        a.open(file.clone(), String::new(), || {});
+        wait(&mut a);
+        assert!(a.is_epub(), "{}", a.notice);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.toc.len(), 3);
+        assert_eq!(b.toc[0].page, 0);
+        assert_eq!(b.toc[1].level, 1);
+        let pier = b.toc[1].page;
+        let last = b.view.pages.len() - 1;
+        assert!(pier > 1 && pier < last - 1);
+        assert_eq!(b.toc[2].page, last);
+        assert_eq!(b.view.zoom, Zoom::Page);
+        a.act(Action::Select(last - 1));
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        let pixels = b
+            .cache
+            .front()
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .data_as_u8_slice();
+        assert!(pixels.chunks_exact(4).any(|p| p == [26, 126, 244, 255]));
+        a.search("SeaBREEZE".into(), false);
+        wait(&mut a);
+        assert_eq!(a.book.as_ref().unwrap().hit.as_ref().unwrap().page, pier);
+        a.act(Action::Find);
+        a.search("灯塔".into(), false);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.hit.as_ref().unwrap().page, b.view.pages.len() - 1);
+        assert!(b.hit_rects().iter().all(|r| r.intersect(b.view.area).w > 0));
+        a.act(Action::TextMode);
+        wait(&mut a);
+        let hit = a.book.as_ref().unwrap().hit.as_ref().unwrap();
+        let page = hit.page;
+        let rect = hit.boxes[0];
+        select_point(&mut a, page, rect.x0 + 1., rect.center().y, true);
+        select_point(&mut a, page, rect.x1 - 1., rect.center().y, false);
+        assert_eq!(selected(&mut a).unwrap(), "灯塔");
+        a.search("unsearchable".into(), false);
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().hit.is_none());
+        a.act(Action::History);
+        assert_eq!(bytes, fs::read(&file).unwrap());
+    }
+}
+#[test]
+fn epub_reflow_anchor_font_and_config_roundtrip() {
+    let tmp = Temp::new();
+    let hist = tmp.0.join("history.json");
+    let cfg = tmp.0.join("config.json");
+    fs::write(&cfg, br#"{"width":720,"height":480,"dark":true}"#).unwrap();
+    let mut c = Config::read(&cfg);
+    assert!(c.dark);
+    assert_eq!(c.epub_font.points, 15);
+    let mut a = App::new(hist.clone(), false);
+    let path = tmp.0.join("a.epub");
+    fs::write(&path, epub_fixture(true)).unwrap();
+    a.open(path.clone(), String::new(), || {});
+    wait(&mut a);
+    let pages = a.book.as_ref().unwrap().view.pages.len();
+    a.act(Action::Jump(3));
+    wait(&mut a);
+    let key = || {};
+    let start = a.book.as_ref().unwrap().record().epub_offset.unwrap();
+    assert!(start > 0);
+    a.set_font(crate::epub::ReaderFont {
+        family: "Noto Serif CJK SC".into(),
+        points: 21,
+        weight: 700,
+        italic: true,
+    });
+    for w in (560..810).step_by(17) {
+        a.resize(w, 568, 1.)
+    }
+    a.act(Action::Sidebar);
+    a.act(Action::Theme);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.pages.len() > pages);
+    assert!(b.view.current() > 3);
+    assert_eq!(b.record().epub_offset, Some(start));
+    assert!(
+        b.cache
+            .front()
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .data_as_u8_slice()[0]
+            < 70
+    );
+    a.act(Action::History);
+    c.epub_font = a.epub_font.clone();
+    c.write(&cfg).unwrap();
+    assert_eq!(Config::read(&cfg).epub_font, c.epub_font);
+    let mut a = App::new(hist, false);
+    a.open(path, String::new(), key);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 3);
+    a.wheel(200, 200, 3., false, false);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 4);
+    a.act(Action::Plus);
+    wait(&mut a);
+    assert_eq!(a.epub_font.points, 16);
+    a.act(Action::Actual);
+    wait(&mut a);
+    assert_eq!(a.epub_font.points, 15);
+}
+#[test]
+fn epub_controls_and_history_filters() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    let file = tmp.0.join("海风.epub");
+    fs::write(&file, epub_fixture(false)).unwrap();
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    for (width, dpi) in [(524, 1.), (620, 1.25), (720, 1.5), (940, 1.75), (1080, 2.)] {
+        a.resize((width as f64 * dpi) as i32, (500. * dpi) as i32, dpi);
+        let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+        let layout = crate::ui::render(&a, &mut pixels);
+        for action in [
+            Action::Font,
+            Action::Minus,
+            Action::Plus,
+            Action::History,
+            Action::Go,
+            Action::TextMode,
+            Action::Find,
+            Action::Next,
+            Action::Full,
+        ] {
+            let r = layout.rect(action);
+            assert!(r.w > 0 && r.right() <= a.w);
+            assert_eq!(layout.at(r.x + r.w / 2, r.y + r.h / 2), action);
+        }
+        assert_eq!(layout.rect(Action::Rotate).w, 0);
+    }
+    a.act(Action::History);
+    for path in [
+        "D:/Reading/英语.EPUB",
+        "D:/Other/旅行.epub",
+        "D:/ReadING/海风.PDF",
+    ] {
+        a.lib.edit(Change::Book(Entry {
+            path: path.into(),
+            ..Default::default()
+        }));
+    }
+    a.save();
+    a.resize(720, 660, 1.);
+    a.act(Action::Format(Filter::Pdf));
+    assert_eq!(a.recent_indices(), [0]);
+    a.act(Action::Format(Filter::Epub));
+    assert_eq!(a.recent_indices(), [1, 2, 3]);
+    a.act(Action::Find);
+    assert_eq!(a.panel, Panel::Filter);
+    a.set_query("reading".into());
+    assert_eq!(a.recent_indices(), [2]);
+    let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+    let l = crate::ui::render(&a, &mut pixels);
+    assert_ne!(l.rect(Action::Book(2)).w, 0);
+    assert_eq!(l.rect(Action::Book(0)).w, 0);
+    assert_eq!(l.rect(Action::Clear).w, 0);
+    assert_ne!(l.rect(Action::ResetFilter).w, 0);
+    a.act(Action::Clear);
+    assert_ne!(a.panel, Panel::Clear);
+    let r = l.rect(Action::Remove(2));
+    assert!(r.w > 0);
+    a.act(l.at(r.x + 2, r.y + 2));
+    assert_eq!(a.lib.data.recent.len(), 3);
+    assert!(a.recent_indices().is_empty());
+    assert!(a.lib.data.recent[0].path.ends_with("海风.PDF"));
+    a.act(Action::ResetFilter);
+    assert_eq!(a.recent_indices(), [0, 1, 2]);
+    a.set_query(" 海风 ".into());
+    assert_eq!(a.recent_indices(), [0, 2]);
+    let l = crate::ui::render(&a, &mut pixels);
+    assert_ne!(l.rect(Action::Book(2)).w, 0);
+}
+#[test]
+fn invalid_epub_keeps_current_document() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    let pdf = tmp.0.join("book.pdf");
+    fs::write(&pdf, sample(2)).unwrap();
+    a.open(pdf.clone(), String::new(), || {});
+    wait(&mut a);
+    let bad = tmp.0.join("bad.epub");
+    fs::write(&bad, b"broken archive").unwrap();
+    a.open(bad, String::new(), || {});
+    wait(&mut a);
+    assert!(!a.notice.is_empty());
+    assert!(!a.is_epub());
+    assert_eq!(a.book.as_ref().unwrap().path, pdf);
+    a.save();
+    assert_eq!(a.lib.data.recent.len(), 1);
+}
+
+#[test]
+fn epub_transient_input_preserves_current_pagination() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    let path = tmp.0.join("轻小说.epub");
+    fs::write(&path, epub_fixture(true)).unwrap();
+    a.open(path, String::new(), || {});
+    wait(&mut a);
+    a.act(Action::Jump(2));
+    wait(&mut a);
+    let start = a.area();
+    let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+    for action in [Action::Go, Action::Find] {
+        a.act(action);
+        assert_eq!(a.area(), start);
+        assert!(a.book.as_ref().unwrap().requested.is_none());
+        let l = crate::ui::render(&a, &mut pixels);
+        assert!(l.edit.w > 0 && l.edit.bottom() <= start.y);
+        assert!(l.rect(Action::Cancel).w > 0);
+        assert_eq!(l.rect(Action::Font).w, 0);
+        a.act(Action::Cancel);
+        assert_eq!(a.book.as_ref().unwrap().view.current(), 2);
+    }
+    a.act(Action::ToggleControls);
+    wait(&mut a);
+    let full = a.area();
+    a.act(Action::Go);
+    assert_eq!(a.area(), full);
+    a.act(Action::Cancel);
+    a.act(Action::ToggleControls);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 2);
+}
+
+#[test]
+fn filtered_history_can_scroll_and_reset_at_minimum_width() {
+    let tmp = Temp::new();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    for i in 0..70 {
+        let ext = if i % 3 == 1 { "epub" } else { "pdf" };
+        a.lib.data.recent.push(Entry {
+            path: format!("dir/Book-{i}.{ext}").into(),
+            ..Default::default()
+        });
+    }
+    a.resize(524, 350, 1.);
+    let initial = a.scroll_max();
+    a.act(Action::Format(Filter::Epub));
+    assert!(a.scroll_max() > 0 && a.scroll_max() < initial);
+    a.wheel(200, 240, 1000., false, false);
+    assert_eq!(a.home_y, a.scroll_max());
+    let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+    let l = crate::ui::render(&a, &mut pixels);
+    let last = *a.recent_indices().last().unwrap();
+    assert!(l.rect(Action::Book(last)).h > 0);
+    for action in [
+        Action::Find,
+        Action::Format(Filter::All),
+        Action::Format(Filter::Pdf),
+        Action::Format(Filter::Epub),
+    ] {
+        let r = l.rect(action);
+        assert_eq!(l.at(r.x + r.w / 2, r.y + r.h / 2), action)
+    }
+    a.act(Action::Find);
+    a.set_query("no matches".into());
+    assert_eq!(a.home_y, 0);
+    let l = crate::ui::render(&a, &mut pixels);
+    assert!(l.rect(Action::ResetFilter).w > 0);
+    assert!(
+        !l.zones
+            .iter()
+            .any(|(_, a)| matches!(a, Action::Book(_) | Action::Remove(_) | Action::Clear))
+    );
+    a.act(Action::ResetFilter);
+    assert_eq!(a.scroll_max(), initial);
+    assert_eq!(a.recent_indices().len(), 70);
+}
+
+#[test]
+fn epub_style_change_rebuilds_text_without_losing_position() {
+    let tmp = Temp::new();
+    let file = tmp.0.join("样书.epub");
+    fs::write(&file, epub_fixture(true)).unwrap();
+    let mut a = App::new(tmp.0.join("history.json"), false);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    a.act(Action::Jump(2));
+    wait(&mut a);
+    let original = a.book.as_ref().unwrap().record().epub_offset;
+    let mut font = a.epub_font.clone();
+    font.weight = 700;
+    font.italic = true;
+    a.set_font(font.clone());
+    assert!(a.book.as_ref().unwrap().requested.is_some());
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.epub.as_ref().unwrap().spec.font, font);
+    assert_eq!(b.record().epub_offset, original);
+    a.act(Action::Plus);
+    wait(&mut a);
+    a.act(Action::Actual);
+    wait(&mut a);
+    assert_eq!(a.epub_font, font);
+}
+
+#[test]
+fn icon_assets_have_alpha_and_common_windows_scales() {
+    let ico = include_bytes!("../assets/reader.ico");
+    assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut sizes = vec![];
+    for entry in ico[6..6 + count * 16].chunks_exact(16) {
+        assert_eq!(entry[0], entry[1]);
+        let size = if entry[0] == 0 {
+            256
+        } else {
+            entry[0] as usize
+        };
+        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        assert!(start >= 6 + count * 16 && start + len <= ico.len() && len > 40);
+        assert_eq!(entry[6], 32);
+        sizes.push(size);
+    }
+    for size in [16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 256] {
+        assert!(sizes.contains(&size));
+    }
+    let logo = crate::epub::decode_image(include_bytes!("../assets/logo.png")).unwrap();
+    assert_eq!(logo.width(), logo.height());
+    assert!(logo.data()[3] < 8);
+    assert!(logo.data().chunks_exact(4).any(|p| p[3] == 255));
+}
+
+#[test]
+fn portable_021_config_and_progress_are_preserved() {
+    let d = Temp::new();
+    let config = d.0.join("config.json");
+    let hist = d.0.join("history.json");
+    let pdf = d.0.join("旧版记录.pdf");
+    let epub = d.0.join("阅读 锚点.epub");
+    fs::write(&pdf, sample(45)).unwrap();
+    fs::write(&epub, epub_fixture(true)).unwrap();
+    let old_config = serde_json::json!({
+        "x":-1320,"y":65,"width":1030,"height":696,"dpi":144,"maximized":true,
+        "dark":true,"epub_font":{"family":"Microsoft YaHei","points":16,"weight":700,"italic":true}
+    });
+    let old_history = serde_json::json!({"recent":[
+        {"path":pdf,"page":14,"in_page":0.33,"center_x":0.5,"zoom":{"percent":130.0},"rotation":1,"at_end":false,"updated":100,"pages":45,"progress":30.0},
+        {"path":epub,"page":2,"epub_offset":900,"zoom":"page","updated":90,"pages":80,"progress":1.25}
+    ]});
+    fs::write(&config, old_config.to_string()).unwrap();
+    fs::write(&hist, old_history.to_string()).unwrap();
+    let cfg = Config::read(&config);
+    assert_eq!(serde_json::to_value(&cfg).unwrap(), old_config);
+    assert!(cfg.epub_font.italic && cfg.dark && cfg.maximized);
+    let mut a = App::new(hist.clone(), cfg.dark);
+    a.epub_font = cfg.epub_font;
+    a.open(pdf.clone(), String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.view.current(), 13);
+    assert_eq!(b.view.rot, 1);
+    assert_eq!(b.view.zoom, Zoom::Percent(130.));
+    assert!((b.view.position().in_page - 0.33).abs() < 0.002);
+    a.act(Action::History);
+    a.open(epub.clone(), String::new(), || {});
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().record().epub_offset, Some(900));
+    a.act(Action::History);
+    let reread = History::read(&hist).unwrap();
+    assert_eq!(reread.recent.len(), 2);
+    assert_eq!(reread.find(&epub).unwrap().epub_offset, Some(900));
+    assert_eq!(reread.find(&pdf).unwrap().position.page, 14);
+}
+
+#[test]
+fn release_identity_matches_cargo_and_icons() {
+    let rc = include_str!("../assets/windows.rc");
+    let manifest = include_str!("../assets/reader.manifest");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(TITLE, "Lito Reader");
+    assert_eq!(env!("CARGO_BIN_NAME"), "LitoReader");
+    assert!(rc.contains(&format!("\"ProductName\", \"{TITLE}\"")));
+    assert!(rc.contains(&format!("\"FileVersion\", \"{version}\"")));
+    assert!(rc.contains(&format!("FILEVERSION {},0", version.replace('.', ","))));
+    assert!(rc.contains("\"OriginalFilename\", \"LitoReader.exe\""));
+    assert!(manifest.contains("name=\"LitoReader\""));
+    assert!(manifest.contains(&format!("version=\"{version}.0\"")));
+    assert!(manifest.contains("PerMonitorV2"));
+    assert!(
+        include_str!("../THIRD-PARTY-NOTICES.txt").starts_with(&format!("{TITLE} {version} |"))
+    );
+    let ico = include_bytes!("../assets/reader.ico");
+    assert_eq!(ico[4], 18);
+    for entry in ico[6..6 + 18 * 16].chunks_exact(16) {
+        let n = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let pos = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        let frame = &ico[pos..pos + len];
+        let decoded = crate::epub::decode_image(frame).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (n, n));
+        assert_eq!(decoded.data()[3], 0);
+        // Internal UI pixels are BGRA. Check the cover, not a white line.
+        assert!(
+            decoded
+                .data()
+                .chunks_exact(4)
+                .any(|p| p == [0xdf, 0x89, 0x52, 255])
+        );
+        if n == 96 {
+            assert_eq!(frame, include_bytes!("../assets/logo.png"));
+        }
+    }
+}
+
+#[test]
+fn tips_follow_document_mode_and_selection() {
+    use crate::tooltip::hint;
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    assert_eq!(hint(&a, Action::Find).unwrap().title, "搜索阅读历史");
+    assert!(hint(&a, Action::Canvas).is_none());
+    assert!(hint(&a, Action::Book(0)).is_none());
+    assert!(
+        hint(&a, Action::Remove(1))
+            .unwrap()
+            .title
+            .contains("保留原文件")
+    );
+    let path = d.0.join("demo.epub");
+    fs::write(&path, epub_fixture(true)).unwrap();
+    a.open(path, String::new(), || {});
+    wait(&mut a);
+    assert_eq!(hint(&a, Action::Font).unwrap().key, "F");
+    assert_eq!(hint(&a, Action::Plus).unwrap().title, "增大字号");
+    assert_eq!(hint(&a, Action::Find).unwrap().title, "查找文字");
+    assert_eq!(hint(&a, Action::TextMode).unwrap().key, "V");
+    a.act(Action::TextMode);
+    assert!(hint(&a, Action::TextMode).unwrap().title.contains("拖动"));
+    a.act(Action::Find);
+    assert_eq!(hint(&a, Action::Submit).unwrap().key, "F3");
+    assert_eq!(hint(&a, Action::Backward).unwrap().key, "Shift + F3");
+    a.act(Action::Cancel);
+    a.act(Action::Sidebar);
+    assert!(hint(&a, Action::Sidebar).unwrap().title.starts_with("收起"));
+}
+
+#[test]
+fn tips_stay_in_bounds_and_never_take_mouse_input() {
+    use crate::{
+        tooltip::{self, Target},
+        ui,
+    };
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    loaded(&mut a, d.0.join("sample.pdf"), sample(6));
+    for (w, scale) in [(524, 1.), (720, 1.25), (950, 1.5), (524, 2.)] {
+        a.resize((w as f64 * scale) as i32, (350. * scale) as i32, scale);
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let layout = ui::render(&a, &mut buf);
+        for action in [
+            Action::Open,
+            Action::History,
+            Action::TextMode,
+            Action::FitWidth,
+            Action::Full,
+            Action::Progress,
+            Action::Go,
+            Action::FitPage,
+            Action::Minus,
+        ] {
+            let r = layout.rect(action);
+            let hit = Target::at(&a, &layout, r.x + r.w / 2, r.y + r.h / 2).unwrap();
+            assert_eq!(hit.action, action);
+            a.hover = action;
+            let tip = hit.current(&a, &layout).unwrap();
+            let measure = |s: &str| a.d(s.chars().count() as i32 * 13);
+            let layer = tooltip::overlay(&a, &mut buf, r, tip, measure);
+            assert!(layer.zones.is_empty());
+            assert_eq!(layer.labels.len(), if tip.key.is_empty() { 1 } else { 2 });
+            for label in &layer.labels {
+                let t = label.rect;
+                assert!(t.x >= 0 && t.y >= 0 && t.right() <= a.w && t.bottom() <= a.h);
+                assert!(t.w >= measure(&label.text));
+                assert!(t.bottom() <= r.y || t.y >= r.bottom());
+            }
+            if action == Action::FitWidth {
+                assert_eq!(layer.labels[1].text, "Ctrl + 2");
+            }
+            a.hover = Action::Canvas;
+            assert!(hit.current(&a, &layout).is_none());
+            a.act(Action::ToggleControls);
+            assert!(Target::at(&a, &layout, r.x + 2, r.y + 2).is_none());
+            a.act(Action::ToggleControls);
+        }
+        assert!(Target::at(&a, &layout, a.w / 2, a.h / 2).is_none());
+        a.dark = !a.dark;
+    }
+}

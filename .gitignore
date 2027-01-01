@@ -1,0 +1,14 @@
+/target/
+/config.json
+/history.json
+/*.tmp
+
+# Portable data and local release artifacts
+/dist/
+/*.exe
+/*.zip
+/*.msix
+*.pfx
+*.p12
+*.key
+*.bak

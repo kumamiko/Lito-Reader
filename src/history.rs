@@ -1,0 +1,288 @@
+//! Portable, atomic history. Each writer merges its own change into the latest
+//! file under a short lock, so closing one window never drops another book.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Zoom {
+    #[default]
+    Width,
+    Page,
+    Percent(f64),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Position {
+    pub page: usize, // one-based, to keep history.json human readable
+    pub in_page: f64,
+    pub center_x: f64,
+    pub zoom: Zoom,
+    pub rotation: u8,
+    pub at_end: bool,
+}
+impl Default for Position {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            in_page: 0.,
+            center_x: 0.5,
+            zoom: Zoom::Width,
+            rotation: 0,
+            at_end: false,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub pages: usize,
+    pub progress: f64,
+    pub updated: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epub_offset: Option<usize>,
+    #[serde(flatten)]
+    pub position: Position,
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct History {
+    pub recent: Vec<Entry>,
+}
+#[derive(Clone, Debug)]
+pub enum Change {
+    Book(Entry),
+    Remove(PathBuf),
+    Clear,
+}
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn display(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    s.strip_prefix(r"\\?\").unwrap_or(&s).into()
+}
+pub fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+pub fn same(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && display(a).eq_ignore_ascii_case(&display(b)))
+}
+impl History {
+    pub fn find(&self, path: &Path) -> Option<&Entry> {
+        self.recent.iter().find(|e| same(&e.path, path))
+    }
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::Book(b) => {
+                self.recent.retain(|e| !same(&e.path, &b.path));
+                self.recent.insert(0, b);
+                self.recent.truncate(500);
+            }
+            Change::Remove(path) => self.recent.retain(|e| !same(&e.path, &path)),
+            Change::Clear => self.recent.clear(),
+        }
+    }
+    pub fn read(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub struct Library {
+    pub path: PathBuf,
+    pub data: History,
+    pending: Vec<Change>,
+}
+impl Library {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            data: History::read(&path).unwrap_or_default(),
+            path,
+            pending: Vec::new(),
+        }
+    }
+    pub fn refresh(&mut self) {
+        if self.pending.is_empty()
+            && let Ok(latest) = History::read(&self.path)
+        {
+            self.data.recent = latest.recent;
+        }
+    }
+    pub fn edit(&mut self, op: Change) {
+        self.data.apply(op.clone());
+        self.pending.retain(|p| match (&op, p) {
+            (Change::Clear, _) => false,
+            (Change::Book(a), Change::Book(b)) => !same(&a.path, &b.path),
+            (_, _) => true,
+        });
+        self.pending.push(op);
+    }
+    pub fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub fn flush(&mut self) -> io::Result<()> {
+        if !self.pending() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let _guard = Guard::get(&self.path)?;
+        let mut merged = History::read(&self.path)?;
+        for op in &self.pending {
+            merged.apply(op.clone())
+        }
+        atomic(&self.path, &merged)?;
+        self.data = merged;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct Guard(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl Guard {
+    fn get(path: &Path) -> io::Result<Self> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use windows_sys::Win32::{Foundation::*, System::Threading::*};
+        let mut h = DefaultHasher::new();
+        display(path).to_lowercase().hash(&mut h);
+        // Keep the v0.2.x mutex namespace when both executables share one history file.
+        let key: Vec<_> = format!(r"Local\rust-reader-{:016x}", h.finish())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, key.as_ptr());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            match WaitForSingleObject(handle, 400) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+                _ => {
+                    CloseHandle(handle);
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn atomic(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), now()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let write = (|| -> io::Result<()> {
+        serde_json::to_writer_pretty(&mut file, data)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    Ok(())
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub maximized: bool,
+    pub dark: bool,
+    pub epub_font: crate::epub::ReaderFont,
+}
+impl Config {
+    pub fn read(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        // In portable mode another program might own a same-named JSON
+        // file. A malformed or unrelated file must not be overwritten.
+        match fs::read(path) {
+            Ok(bytes) => {
+                let _: Self = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        atomic(path, self)
+    }
+    pub fn place(&self, work: crate::view::Box2, dpi: u32) -> crate::view::Box2 {
+        let saved = self.width >= 280 && self.height >= 200 && self.dpi >= 48;
+        let s = dpi as f64 / 96.;
+        let k = dpi as f64 / self.dpi.max(48) as f64;
+        let w = (if saved {
+            (self.width as f64 * k).round() as i32
+        } else {
+            (1024. * s) as i32
+        })
+        .max((540. * s) as i32)
+        .min(work.w);
+        let h = (if saved {
+            (self.height as f64 * k).round() as i32
+        } else {
+            (860. * s) as i32
+        })
+        .max((390. * s) as i32)
+        .min(work.h);
+        let x = if saved {
+            self.x
+        } else {
+            work.x + (work.w - w) / 2
+        };
+        let y = if saved {
+            self.y
+        } else {
+            work.y + (work.h - h) / 2
+        };
+        // Allow the invisible resize border of a maximized-looking normal window.
+        let edge = (8. * s) as i32;
+        crate::view::bx(
+            x.clamp(work.x - edge, work.right() - w + edge),
+            y.clamp(work.y - edge, work.bottom() - h + edge),
+            w,
+            h,
+        )
+    }
+}
