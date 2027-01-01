@@ -32,6 +32,11 @@ pub enum Action {
     Help,
     Full,
     ToggleControls,
+    PageLayout,
+    TogglePair,
+    Pair(bool),
+    Cover,
+    Direction(bool),
     TextMode,
     Sidebar,
     Find,
@@ -70,6 +75,7 @@ pub enum Panel {
     Password,
     Help,
     Clear,
+    Layout,
 }
 impl Panel {
     pub fn edit(self) -> bool {
@@ -80,6 +86,7 @@ impl Panel {
     }
 }
 pub struct Book {
+    pub layout: ReadingLayout,
     pub epub: Option<epub::Map>,
     pub requested: Option<Spec>,
     pub worker: Worker,
@@ -137,6 +144,9 @@ impl Book {
         }
     }
     pub fn refresh(&mut self) {
+        self.refresh_for(false);
+    }
+    fn refresh_for(&mut self, resizing: bool) {
         if let Some(map) = &mut self.epub {
             map.moved(self.view.current());
         }
@@ -159,7 +169,10 @@ impl Book {
             }
         }
         self.trim();
-        let _ = self.worker.tx.send(Task::Draw(want));
+        let _ = self.worker.tx.send(Task::Draw {
+            tiles: want,
+            resizing,
+        });
     }
     fn image(&mut self, t: Tile, pic: Option<Pixmap>) {
         if self.cache.iter().any(|v| v.0 == t) {
@@ -178,6 +191,7 @@ impl Book {
     pub fn record(&self) -> Entry {
         Entry {
             path: self.path.clone(),
+            layout: self.layout,
             epub_offset: self.epub.as_ref().map(|m| m.offset(self.view.current())),
             pages: self.view.pages.len(),
             updated: now(),
@@ -238,6 +252,7 @@ pub struct App {
     pub toc_y: i32,
     pub home_y: i32,
     pub hover: Action,
+    pub layout_cursor: usize,
     pub panel: Panel,
     pub notice: String,
     pub dirty: bool,
@@ -265,6 +280,7 @@ impl App {
             toc_y: 0,
             home_y: 0,
             hover: Action::None,
+            layout_cursor: 0,
             panel: Panel::None,
             notice: String::new(),
             dirty: false,
@@ -291,6 +307,13 @@ impl App {
     }
     pub fn is_epub(&self) -> bool {
         self.book.as_ref().is_some_and(|b| b.epub.is_some())
+    }
+    pub fn arrow(&self, right: bool) -> Action {
+        if right != self.book.as_ref().is_some_and(|b| b.view.rtl()) {
+            Action::Next
+        } else {
+            Action::Prev
+        }
     }
     pub fn set_font(&mut self, font: ReaderFont) {
         self.epub_font = font.checked();
@@ -403,9 +426,19 @@ impl App {
             self.toc_y = self.toc_y.clamp(0, self.toc_max());
         }
         if let Some(b) = self.book.as_mut() {
+            let resizing = b.epub.is_none()
+                && area != b.view.area
+                && matches!(b.view.zoom, Zoom::Width | Zoom::Page);
             b.view.resize(area, self.scale);
             if let Some(epub) = &b.epub {
-                let spec = Spec::new(area, self.scale, &self.epub_font, self.dark);
+                b.view.set_layout(epub.effective(b.layout));
+                let spec = Spec::new(
+                    area,
+                    self.scale,
+                    &self.epub_font,
+                    self.dark,
+                    b.layout.paired,
+                );
                 if b.requested.as_ref().unwrap_or(&epub.spec) != &spec {
                     b.serial += 1;
                     b.hit = None;
@@ -414,8 +447,10 @@ impl App {
                         b.requested = Some(spec);
                     }
                 }
+            } else {
+                b.view.set_layout(b.layout);
             }
-            b.refresh()
+            b.refresh_for(resizing)
         }
     }
     pub fn panel(&mut self, p: Panel) {
@@ -463,6 +498,7 @@ impl App {
             self.scale,
             &self.epub_font,
             self.dark,
+            self.lib.data.find(&path).is_some_and(|e| e.layout.paired),
         );
         match Worker::start(path.clone(), password, spec, wake) {
             Ok(worker) => {
@@ -509,8 +545,11 @@ impl App {
                     // anchor near the end of the last page.
                     let top = if self.controls_hidden { 0 } else { self.d(50) };
                     let area = bx(0, top, self.w, (self.h - top - self.status()).max(1));
-                    let view = View::new(info.dims, area, self.scale, pos);
+                    let layout = saved.map(|e| e.layout).unwrap_or_default();
+                    let effective = info.epub.as_ref().map_or(layout, |m| m.effective(layout));
+                    let view = View::with_layout(info.dims, area, self.scale, pos, effective);
                     self.book = Some(Book {
+                        layout,
                         worker: p.worker,
                         epub: info.epub,
                         requested: None,
@@ -543,7 +582,13 @@ impl App {
                         }
                         let old = b.epub.as_ref().unwrap().offset(b.view.current());
                         let pos = map.restore(old);
-                        b.view = View::new(info.dims, b.view.area, self.scale, pos);
+                        b.view = View::with_layout(
+                            info.dims,
+                            b.view.area,
+                            self.scale,
+                            pos,
+                            map.effective(b.layout),
+                        );
                         b.toc = info.toc;
                         b.epub = Some(map);
                         b.requested = None;
@@ -568,16 +613,27 @@ impl App {
                     }
                     Event::Found(id, hit) if id == b.serial => {
                         b.finding = false;
-                        b.hit = hit;
+                        b.hit = hit.filter(|h| h.page < b.view.pages.len());
                         if let Some(h) = &b.hit {
                             b.view.go(h.page);
                             if b.epub.is_none()
                                 && let Some(r) = b.hit_rects().first()
                             {
                                 let a = b.view.area;
-                                let y = b.view.y + i64::from(r.y - a.y - a.h / 3);
-                                let x = r.x - a.x + r.w / 2 - a.w / 2;
-                                b.view.scroll(y, x);
+                                // Keep an already visible result in its spread, without
+                                // centring the gutter or scrolling to the previous row.
+                                let dy = if r.y < a.y || r.bottom() > a.bottom() {
+                                    r.y - a.y - a.h / 3
+                                } else {
+                                    0
+                                };
+                                let dx = if r.x < a.x || r.right() > a.right() {
+                                    r.x - a.x + r.w / 2 - a.w / 2
+                                } else {
+                                    0
+                                };
+                                b.view.scroll(b.view.y + i64::from(dy), b.view.pan + dx);
+                                b.view.focus_page(h.page);
                             }
                             self.dirty = true;
                             b.refresh();
@@ -646,6 +702,45 @@ impl App {
         use Action::*;
         self.notice.clear();
         match action {
+            PageLayout if self.book.is_some() && !self.controls_hidden => {
+                if self.panel == Panel::Layout {
+                    self.panel(Panel::None);
+                } else {
+                    self.layout_cursor = usize::from(self.book.as_ref().unwrap().layout.paired);
+                    self.panel(Panel::Layout);
+                }
+            }
+            TogglePair | Pair(_) | Cover | Direction(_) if self.book.is_some() => {
+                let b = self.book.as_mut().unwrap();
+                match action {
+                    TogglePair => b.layout.paired = !b.layout.paired,
+                    Pair(value) => b.layout.paired = value,
+                    Cover => {
+                        b.layout.cover = !b.layout.cover;
+                        b.layout.paired = true;
+                    }
+                    Direction(rtl) => {
+                        b.layout.rtl = rtl;
+                        b.layout.paired = true;
+                    }
+                    _ => unreachable!(),
+                }
+                self.hover = None;
+                self.dirty = true;
+                self.wheel_delta = 0.;
+                self.panel(Panel::None);
+                if self.book.as_ref().is_some_and(|b| {
+                    b.layout.paired
+                        && b.epub.is_some()
+                        && !b
+                            .requested
+                            .as_ref()
+                            .map_or_else(|| b.view.layout.paired, |spec| spec.paired)
+                }) {
+                    self.notice =
+                        "当前宽度不足，已临时使用单栏。加宽窗口或减小字号可恢复双栏。".into();
+                }
+            }
             History => {
                 self.save();
                 self.opening = Option::None;
@@ -747,8 +842,8 @@ impl App {
             Go if self.book.is_some() => self.panel(Panel::Page),
             Find if self.book.is_some() => self.panel(Panel::Search),
             Jump(i) | Select(i) => self.change(|v| v.go(i)),
-            Prev => self.change(|v| v.go(v.current().saturating_sub(1))),
-            Next => self.change(|v| v.go(v.current() + 1)),
+            Prev => self.change(|v| v.turn(-1)),
+            Next => self.change(|v| v.turn(1)),
             Minus => self.zoom(1. / 1.15, Option::None),
             Plus => self.zoom(1.15, Option::None),
             FitPage => self.change(|v| v.zoom_at(Zoom::Page, Option::None)),
@@ -772,7 +867,7 @@ impl App {
                 if zoom {
                     self.zoom(if steps < 0 { 1.1 } else { 0.9 }, None)
                 } else {
-                    self.change(|v| v.go((v.current() as i32 + steps).max(0) as usize))
+                    self.change(|v| v.turn(steps))
                 }
             }
         } else if zoom {

@@ -171,7 +171,7 @@ impl Mark {
     fn at(view: &View, x: i32, y: i32) -> Self {
         let x = x.clamp(view.area.x, view.area.right() - 1);
         let y = y.clamp(view.area.y, view.area.bottom() - 1);
-        let page = view.page_at(view.y + i64::from(y - view.area.y));
+        let page = view.nearest_page(x, y);
         let point = transform(view, page).inverse() * Point::new(x as f64, y as f64);
         Self { page, point }
     }
@@ -229,6 +229,9 @@ impl Selection {
     }
     pub fn begin(&mut self, view: &View, x: i32, y: i32) {
         self.clear();
+        if view.layout.paired && view.hit_page(x, y).is_none() {
+            return;
+        }
         let anchor = Mark::at(view, x, y);
         self.span = Some(Span {
             anchor,
@@ -310,7 +313,9 @@ impl Selection {
             need.push(job.next)
         }
         for i in visible {
-            if !self.pages.contains_key(&i) && need.first() != Some(&i) {
+            let clip = view.rect(i).intersect(view.area);
+            if clip.w > 0 && clip.h > 0 && !self.pages.contains_key(&i) && need.first() != Some(&i)
+            {
                 need.push(i);
             }
         }

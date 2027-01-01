@@ -22,6 +22,9 @@ pub enum Zoom {
 pub struct Position {
     pub page: usize, // one-based, to keep history.json human readable
     pub in_page: f64,
+    // A whole spread fits on screen. Remember where to resume at larger sizes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub anchored: bool,
     pub center_x: f64,
     pub zoom: Zoom,
     pub rotation: u8,
@@ -32,11 +35,34 @@ impl Default for Position {
         Self {
             page: 1,
             in_page: 0.,
+            anchored: false,
             center_x: 0.5,
             zoom: Zoom::Width,
             rotation: 0,
             at_end: false,
         }
+    }
+}
+// Persist the requested layout even when a narrow viewport only fits one column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadingLayout {
+    pub paired: bool,
+    pub cover: bool,
+    pub rtl: bool,
+}
+impl Default for ReadingLayout {
+    fn default() -> Self {
+        Self {
+            paired: false,
+            cover: true,
+            rtl: false,
+        }
+    }
+}
+impl ReadingLayout {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -48,6 +74,8 @@ pub struct Entry {
     pub updated: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epub_offset: Option<usize>,
+    #[serde(skip_serializing_if = "ReadingLayout::is_default")]
+    pub layout: ReadingLayout,
     #[serde(flatten)]
     pub position: Position,
 }

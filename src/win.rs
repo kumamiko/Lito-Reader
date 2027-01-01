@@ -447,6 +447,17 @@ impl Host {
                 let pixels = slice::from_raw_parts_mut(f.ptr, w as usize * h as usize * 4);
                 self.layout = ui::render(&self.a, pixels);
                 draw_labels(f.dc, &mut self.fonts, &self.layout);
+                if self.a.panel == Panel::Layout {
+                    GdiFlush();
+                    let pixels = slice::from_raw_parts_mut(f.ptr, w as usize * h as usize * 4);
+                    let menu = crate::layout_menu::render(
+                        &self.a,
+                        pixels,
+                        self.layout.rect(Action::PageLayout),
+                    );
+                    draw_labels(f.dc, &mut self.fonts, &menu);
+                    self.layout.zones = menu.zones;
+                }
                 if let Some(t) = self.tip
                     && let Some(hint) = t.current(&self.a, &self.layout)
                 {
@@ -654,6 +665,9 @@ impl Host {
     }
     unsafe fn execute(&mut self, act: Action) {
         use Action::*;
+        if act == Full && self.a.panel == Panel::Layout {
+            self.a.panel(Panel::None);
+        }
         if matches!(act, History) && self.a.full {
             self.fullscreen()
         }
@@ -711,6 +725,33 @@ impl Host {
         let key = msg.wParam as u16;
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
+        if self.a.panel == Panel::Layout && msg.message == WM_KEYDOWN {
+            let options = crate::layout_menu::options(self.a.book.as_ref().unwrap());
+            match key {
+                VK_CONTROL | VK_SHIFT => return true,
+                VK_L if msg.lParam & shortcuts::WAS_DOWN != 0 => return true,
+                VK_UP | VK_DOWN => {
+                    let delta = if key == VK_UP { options.len() - 1 } else { 1 };
+                    self.a.layout_cursor = (self.a.layout_cursor + delta) % options.len();
+                    self.a.hover = None;
+                    self.redraw();
+                    return true;
+                }
+                VK_RETURN | VK_SPACE => {
+                    self.execute(options[self.a.layout_cursor.min(options.len() - 1)]);
+                    return true;
+                }
+                VK_ESCAPE => {
+                    self.execute(Cancel);
+                    return true;
+                }
+                VK_L if ctrl => {
+                    self.execute(Cancel);
+                    return true;
+                }
+                _ => self.execute(Cancel),
+            }
+        }
         if let Some(action) =
             shortcuts::toggle(msg.message, key, msg.lParam, ctrl, shift, self.a.panel)
         {
@@ -821,6 +862,19 @@ impl Host {
             return true;
         }
         let act = match key {
+            VK_L if !shift && self.a.panel != Panel::Password => {
+                if msg.lParam & shortcuts::WAS_DOWN != 0 || self.drag.is_some() {
+                    return true;
+                }
+                if ctrl {
+                    if self.a.controls_hidden {
+                        self.execute(ToggleControls);
+                    }
+                    PageLayout
+                } else {
+                    TogglePair
+                }
+            }
             VK_F if !ctrl && !shift && self.a.is_epub() && self.a.panel != Panel::Password => {
                 if msg.lParam & shortcuts::WAS_DOWN != 0 {
                     return true;
@@ -858,11 +912,10 @@ impl Host {
             VK_1 | VK_NUMPAD1 if ctrl => Actual,
             VK_2 | VK_NUMPAD2 if ctrl => FitWidth,
             VK_R if !ctrl => Rotate,
-            VK_LEFT => Prev,
-            VK_RIGHT => Next,
+            VK_LEFT | VK_RIGHT => self.a.arrow(key == VK_RIGHT),
             VK_HOME => Jump(0),
             VK_END => {
-                self.a.change(|v| v.scroll(v.max_y, 0));
+                self.a.change(|v| v.seek(1.));
                 self.refresh(true);
                 return true;
             }
@@ -875,7 +928,7 @@ impl Host {
                 let short = !self.a.is_epub() && matches!(key, VK_UP | VK_DOWN);
                 self.a.change(|v| {
                     if v.zoom == history::Zoom::Page && !short {
-                        v.go((v.current() as i64 + dir).max(0) as usize)
+                        v.turn(dir as i32)
                     } else {
                         let step = if short {
                             (48. * v.dpi) as i64
@@ -931,19 +984,7 @@ impl Host {
             Drag::Progress => {
                 let r = self.layout.rect(Action::Progress);
                 let f = ((x - r.x) as f64 / r.w.max(1) as f64).clamp(0., 1.);
-                let epub = self.a.is_epub();
-                self.a.change(|v| {
-                    if epub {
-                        v.go((v.pages.len() as f64 * f) as usize);
-                    } else if f >= 1. {
-                        v.scroll(v.max_y, v.pan)
-                    } else {
-                        let p = f * v.pages.len() as f64;
-                        let i = p as usize;
-                        v.go(i);
-                        v.scroll(v.y + (v.pages[i].h as f64 * p.fract()) as i64, 0)
-                    }
-                })
+                self.a.change(|v| v.seek(f));
             }
             Drag::Home | Drag::Toc => {
                 let toc = matches!(drag, Drag::Toc);
@@ -965,6 +1006,9 @@ impl Host {
     unsafe fn press(&mut self, x: i32, y: i32) {
         let action = self.layout.at(x, y);
         self.pressed = action;
+        if action == Action::Canvas {
+            self.a.change(|v| v.focus_at(x, y));
+        }
         if self.a.panel == Panel::Search && matches!(action, Action::Canvas | Action::Select(_)) {
             SetFocus(self.hwnd);
         }
@@ -1082,6 +1126,10 @@ impl Host {
             self.dismiss_tip();
         }
         match msg {
+            WM_ACTIVATE if (w & 0xffff) == 0 && self.a.panel == Panel::Layout => {
+                self.execute(Action::Cancel);
+                return None;
+            }
             WM_COMMAND
                 if (w >> 16) as u32 == EN_CHANGE
                     && l as HWND == self.edit
@@ -1218,7 +1266,10 @@ impl Host {
                 return Some(1);
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                if !matches!(self.a.panel, Panel::Help | Panel::Clear | Panel::Password) {
+                if !matches!(
+                    self.a.panel,
+                    Panel::Help | Panel::Clear | Panel::Password | Panel::Layout
+                ) {
                     let (x, y) = mouse(l);
                     let mut pt = POINT { x, y };
                     ScreenToClient(hwnd, &mut pt);

@@ -69,8 +69,16 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                 s.hint(v.current()).to_string()
             } else if b.epub.is_some() {
                 format!(
-                    "EPUB   ·   {}   {} pt",
-                    app.epub_font.family, app.epub_font.points
+                    "EPUB{}   ·   {}   {} pt",
+                    if v.layout.paired {
+                        " 双栏"
+                    } else if b.layout.paired {
+                        " 临时单栏"
+                    } else {
+                        ""
+                    },
+                    app.epub_font.family,
+                    app.epub_font.points
                 )
             } else {
                 format!(
@@ -80,7 +88,7 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                         Zoom::Page => "适合整页",
                         _ => "自定义缩放",
                     },
-                    v.current() + 1,
+                    v.page_label(),
                     v.pages.len()
                 )
             };
@@ -719,7 +727,13 @@ fn reader(p: &mut PaintUi, b: &Document) {
     p.rect(bx(0, h - 1, w, 1), c.line);
     let compact = w < d(720);
     let small = w < d(620);
-    let field = d(if compact { 92 } else { 112 });
+    let field = d(if compact {
+        92
+    } else if v.layout.paired {
+        124
+    } else {
+        112
+    });
     let epub = b.epub.is_some();
     let zoom = d(if epub {
         if compact { 76 } else { 102 }
@@ -728,11 +742,11 @@ fn reader(p: &mut PaintUi, b: &Document) {
     });
     let pad = d(if compact { 5 } else { 12 });
     let buttons = if small {
-        12
+        13
     } else if compact {
-        14
-    } else {
         15
+    } else {
+        16
     };
     let step = d(if small {
         29
@@ -745,8 +759,13 @@ fn reader(p: &mut PaintUi, b: &Document) {
     let sy = (h - step) / 2;
     let mut left = d(10);
     let mut right = w - d(10);
-    for act in [History, Open, Sidebar] {
-        p.button(bx(left, sy, step, step), act, act == Sidebar && a.sidebar);
+    for act in [History, Open, Sidebar, PageLayout] {
+        p.button(
+            bx(left, sy, step, step),
+            act,
+            act == Sidebar && a.sidebar
+                || act == PageLayout && (b.layout.paired || a.panel == Panel::Layout),
+        );
         left += step;
     }
     for act in [Full, Help, Theme, Find, TextMode, Rotate] {
@@ -776,8 +795,17 @@ fn reader(p: &mut PaintUi, b: &Document) {
     p.zone(page, Go);
     p.text(
         page,
-        format!("{}  /  {}", v.current() + 1, v.pages.len()),
-        13,
+        if v.layout.paired {
+            let label = format!("{} / {}", v.page_label(), v.pages.len());
+            if label.chars().count() > if compact { 12 } else { 16 } {
+                v.page_label()
+            } else {
+                label
+            }
+        } else {
+            format!("{}  /  {}", v.current() + 1, v.pages.len())
+        },
+        if compact && v.layout.paired { 12 } else { 13 },
         true,
         c.fg,
         Center,
@@ -920,6 +948,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("隐藏或显示阅读控件", "Tab"),
     ("进入或退出全屏", "F11 或 Alt + Enter"),
     ("打开或关闭快捷键帮助", "Ctrl + /"),
+    ("切换布局 / 布局菜单", "L / Ctrl + L"),
     ("关闭面板或退出全屏", "Esc"),
 ];
 
@@ -931,7 +960,7 @@ fn modal(p: &mut PaintUi) {
     let cy = a.h / 2;
     let clear = a.panel == Panel::Clear;
     let compact = !clear && a.h < d(416);
-    let header = d(if compact { 44 } else { 58 });
+    let header = d(if compact { 40 } else { 58 });
     let footer = d(if compact { 6 } else { 14 });
     let count = SHORTCUTS.len() as i32;
     let w = d(if clear { 400 } else { 492 }).min(a.w - d(24));
@@ -994,6 +1023,12 @@ fn modal(p: &mut PaintUi) {
         let top = |i: i32| r.y + header + space * i / count;
         for (i, &(label, key)) in SHORTCUTS.iter().enumerate() {
             let (label, key) = match (a.is_epub(), i) {
+                (_, 6) if a.book.as_ref().is_some_and(|b| b.view.rtl()) => {
+                    ("上一组 / 下一组", "→ / ←")
+                }
+                (_, 6) if a.book.as_ref().is_some_and(|b| b.view.layout.paired) => {
+                    ("上一组 / 下一组", "← / →")
+                }
                 (true, 5) => ("滚轮翻页 / 拖动纸面", "滚轮 / 按住鼠标左键"),
                 (true, 8) => ("选择阅读字体与字号", "F"),
                 (true, 9) => ("调节字号", "Ctrl + 滚轮"),

@@ -53,7 +53,7 @@ pub enum Event {
 }
 pub enum Task {
     Reflow(crate::epub::Spec),
-    Draw(Vec<Tile>),
+    Draw { tiles: Vec<Tile>, resizing: bool },
     Text(Vec<usize>),
     Find(Option<Lookup>),
 }
@@ -410,6 +410,7 @@ fn work(
     }
     let settings = settings();
     let mut targets: VecDeque<Tile> = VecDeque::new();
+    let mut resizing = false;
     let mut text_pages: VecDeque<usize> = VecDeque::new();
     let mut search: Option<Lookup> = None;
 
@@ -422,7 +423,18 @@ fn work(
         let mut text_cache = InterpreterCache::new();
         let mut count = 0;
         loop {
-            let task = if targets.is_empty() && text_pages.is_empty() && search.is_none() {
+            // During a live resize, reuse the last raster on screen and keep
+            // only the latest set of requested tiles. Idle readers block on recv.
+            let task = if resizing {
+                match requests.recv_timeout(std::time::Duration::from_millis(35)) {
+                    Ok(t) => Some(t),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break 'document,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        resizing = false;
+                        None
+                    }
+                }
+            } else if targets.is_empty() && text_pages.is_empty() && search.is_none() {
                 match requests.recv() {
                     Ok(t) => Some(t),
                     Err(_) => break 'document,
@@ -433,10 +445,19 @@ fn work(
             for task in task.into_iter().chain(requests.try_iter()) {
                 match task {
                     Task::Reflow(_) => (),
-                    Task::Draw(list) => targets = list.into(),
+                    Task::Draw {
+                        tiles,
+                        resizing: defer,
+                    } => {
+                        resizing = defer && !tiles.is_empty();
+                        targets = tiles.into();
+                    }
                     Task::Text(list) => text_pages = list.into(),
                     Task::Find(q) => search = q,
                 }
+            }
+            if resizing {
+                continue;
             }
             let idx = if let Some(t) = targets.pop_front() {
                 let bitmap =

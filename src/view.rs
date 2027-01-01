@@ -1,6 +1,9 @@
 //! Continuous page layout, in physical pixels. The stored anchor is relative
 //! to the paper, not a pixel offset into a particular desktop or DPI.
-use crate::history::{Position, Zoom};
+use crate::history::{Position, ReadingLayout, Zoom};
+pub fn gutter(dpi: f64) -> i32 {
+    (12. * dpi).round() as i32
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Box2 {
     pub x: i32,
@@ -69,6 +72,9 @@ pub struct View {
     pub rot: u8,
     pub dpi: f64,
     gap: i32,
+    pub layout: ReadingLayout,
+    focus: Option<usize>,
+    anchor: Option<f64>,
 }
 fn valid_dim(n: f64) -> f64 {
     if n.is_finite() {
@@ -78,12 +84,25 @@ fn valid_dim(n: f64) -> f64 {
     }
 }
 impl View {
+    #[cfg(test)]
     pub fn new(dims: Vec<(f64, f64)>, area: Box2, dpi: f64, pos: Position) -> Self {
+        Self::with_layout(dims, area, dpi, pos, ReadingLayout::default())
+    }
+    pub fn with_layout(
+        dims: Vec<(f64, f64)>,
+        area: Box2,
+        dpi: f64,
+        pos: Position,
+        layout: ReadingLayout,
+    ) -> Self {
         assert!(!dims.is_empty());
         let mut v = Self {
             dims,
-            pages: vec![],
+            pages: Vec::new(),
             area,
+            layout,
+            focus: None,
+            anchor: None,
             y: 0,
             max_y: 0,
             pan: 0,
@@ -109,73 +128,236 @@ impl View {
         let i = self.current();
         self.pages[i].w as f64 / self.size(i).0 / self.dpi * 75.
     }
+    pub fn set_layout(&mut self, layout: ReadingLayout) {
+        if self.layout == layout {
+            return;
+        }
+        let old = self.position();
+        let regroup = self.layout.paired != layout.paired
+            || (layout.paired && self.layout.cover != layout.cover);
+        let flip = self.rtl() != (layout.paired && layout.rtl);
+        let i = old.page - 1;
+        let x = self.rect(i).x;
+        self.layout = layout;
+        if regroup {
+            self.rebuild();
+            self.restore(Position {
+                at_end: false,
+                center_x: 0.5,
+                anchored: old.in_page > 0.,
+                ..old
+            });
+            self.reveal_x(i);
+        } else if flip && self.row_size(i).0 > self.area.w {
+            // Keep the same point on a magnified page when swapping sides.
+            self.pan = (self.page_pan(i) + self.rect(i).x - x).clamp(-self.max_pan, self.max_pan);
+        }
+    }
+    pub fn rtl(&self) -> bool {
+        self.layout.paired && self.layout.rtl
+    }
+    // All page indices remain in source order. Calculate the two row members
+    // by parity, so a single-page book needs no second index or spare bitmaps.
+    pub fn spread(&self, i: usize) -> std::ops::Range<usize> {
+        if !self.layout.paired || self.layout.cover && i == 0 {
+            return i..i + 1;
+        }
+        let first = i - (i - usize::from(self.layout.cover)) % 2;
+        first..(first + 2).min(self.dims.len())
+    }
+    fn row_count(&self) -> usize {
+        if !self.layout.paired {
+            return self.dims.len();
+        }
+        let cover = usize::from(self.layout.cover);
+        cover + (self.dims.len() - cover).div_ceil(2)
+    }
+    fn first_in_row(&self, row: usize) -> usize {
+        if !self.layout.paired {
+            return row;
+        }
+        (2 * row).saturating_sub(usize::from(self.layout.cover))
+    }
+    fn row_index(&self, i: usize) -> usize {
+        if !self.layout.paired {
+            i
+        } else {
+            (i + usize::from(self.layout.cover)) / 2
+        }
+    }
+    fn row_size(&self, i: usize) -> (i32, i32) {
+        let row = self.spread(i);
+        let p = self.pages[row.start];
+        if row.len() == 1 {
+            return (p.w, p.h);
+        }
+        let q = self.pages[row.start + 1];
+        (p.w + q.w + gutter(self.dpi), p.h.max(q.h))
+    }
+    fn padding(&self, h: i32) -> i32 {
+        if self.layout.paired || self.zoom == Zoom::Page || self.dims.len() == 1 {
+            ((self.area.h - h) / 2).max(self.gap)
+        } else {
+            self.gap
+        }
+    }
     fn rebuild(&mut self) {
         self.pages.clear();
+        self.focus = None;
+        self.anchor = None;
         self.gap = (14. * self.dpi).round() as i32;
         let extra = (24. * self.dpi) as i32;
-        let aw = (self.area.w - 2 * extra).max(80) as f64;
+        let width = (self.area.w - 2 * extra).max(80);
         let ah = (self.area.h - 2 * self.gap).max(50) as f64;
         let mut y = 0i64;
         self.max_pan = 0;
-        for i in 0..self.dims.len() {
+        let mut i = 0;
+        while i < self.dims.len() {
+            let row = self.spread(i);
             let (w, h) = self.size(i);
+            let (w2, h2) = if row.len() == 2 {
+                self.size(i + 1)
+            } else {
+                (0., 0.)
+            };
+            // A lone cover or last page occupies one normal slot, centred.
+            let aw = if self.layout.paired {
+                let available = (width - gutter(self.dpi)).max(2);
+                if row.len() == 1 {
+                    available / 2
+                } else {
+                    available
+                }
+            } else {
+                width
+            } as f64;
             let s = match self.zoom {
-                Zoom::Width => aw / w,
-                Zoom::Page => (aw / w).min(ah / h),
+                Zoom::Width => aw / (w + w2),
+                Zoom::Page => (aw / (w + w2)).min(ah / h.max(h2)),
                 Zoom::Percent(p) => p.clamp(10., 800.) / 75. * self.dpi,
-            };
-            let s = s.min(131072. / w.max(h));
-            let (w, h) = (
-                (w * s).round().max(1.) as i32,
-                (h * s).round().max(1.) as i32,
-            );
-            let pad = if self.zoom == Zoom::Page || self.dims.len() == 1 {
-                ((self.area.h - h) / 2).max(self.gap)
-            } else {
-                self.gap
-            };
-            if i == 0 {
-                y = pad as i64
-            } else {
-                y += (pad - self.gap) as i64;
             }
-            self.pages.push(Paper { y, w, h });
-            self.max_pan = self.max_pan.max((w - self.area.w + 2 * extra) / 2);
-            y += i64::from(h + pad);
+            .min(131072. / w.max(w2).max(h).max(h2));
+            let dim = |n: f64| (n * s).round().max(1.) as i32;
+            let height = dim(h.max(h2));
+            let pad = self.padding(height);
+            if i == 0 {
+                y = i64::from(pad)
+            } else {
+                y += i64::from(pad - self.gap);
+            }
+            self.pages.push(Paper {
+                y,
+                w: dim(w),
+                h: dim(h),
+            });
+            if row.len() == 2 {
+                self.pages.push(Paper {
+                    y,
+                    w: dim(w2),
+                    h: dim(h2),
+                });
+            }
+            let span = self.row_size(i).0;
+            self.max_pan = self.max_pan.max((span - self.area.w + 2 * extra) / 2);
+            y += i64::from(height + pad);
+            i = row.end;
         }
         self.max_y = (y - i64::from(self.area.h)).max(0);
     }
+    // Search row bottoms. Two pages in a spread can have different heights
+    // and their individual bottoms are not necessarily sorted.
     pub fn page_at(&self, y: i64) -> usize {
-        self.pages
-            .partition_point(|p| p.y + i64::from(p.h) <= y)
-            .min(self.pages.len() - 1)
+        if !self.layout.paired {
+            return self
+                .pages
+                .partition_point(|p| p.y + i64::from(p.h) <= y)
+                .min(self.pages.len() - 1);
+        }
+        let (mut lo, mut hi) = (0, self.row_count() - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let i = self.first_in_row(mid);
+            if self.pages[i].y + i64::from(self.row_size(i).1) <= y {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.first_in_row(lo)
     }
     pub fn current(&self) -> usize {
+        if let Some(i) = self.focus {
+            return i;
+        }
         if self.y >= self.max_y && self.max_y > 0 {
-            return self.pages.len() - 1;
+            return self.spread(self.pages.len() - 1).start;
         }
         self.page_at(self.y + i64::from(self.gap))
     }
+    pub fn page_label(&self) -> String {
+        let row = self.spread(self.current());
+        if row.len() == 2 {
+            format!("{}–{}", row.start + 1, row.end)
+        } else {
+            (row.start + 1).to_string()
+        }
+    }
     fn page_pan(&self, i: usize) -> i32 {
-        let max = ((self.pages[i].w - self.area.w + (48. * self.dpi) as i32) / 2).max(0);
+        let max = ((self.row_size(i).0 - self.area.w + (48. * self.dpi) as i32) / 2).max(0);
         self.pan.clamp(-max, max)
     }
     pub fn rect(&self, i: usize) -> Box2 {
         let p = self.pages[i];
+        let row = self.spread(i);
+        let width = self.row_size(i).0;
+        let right = row.len() == 2 && (i != row.start) != self.rtl();
         bx(
-            self.area.x + (self.area.w - p.w) / 2 - self.page_pan(i),
+            self.area.x + (self.area.w - width) / 2 - self.page_pan(i)
+                + if right { width - p.w } else { 0 },
             (p.y - self.y).clamp(-1_000_000, 1_000_000) as i32 + self.area.y,
             p.w,
             p.h,
         )
     }
+    pub fn hit_page(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.area.contains(x, y) {
+            return None;
+        }
+        let i = self.page_at(self.y + i64::from(y - self.area.y));
+        self.spread(i).find(|&j| self.rect(j).contains(x, y))
+    }
+    pub fn nearest_page(&self, x: i32, y: i32) -> usize {
+        let i = self.page_at(self.y + i64::from(y - self.area.y));
+        self.spread(i)
+            .min_by_key(|&j| {
+                let r = self.rect(j);
+                (x - x.clamp(r.x, r.right())).abs()
+            })
+            .unwrap()
+    }
+    pub fn focus_page(&mut self, i: usize) {
+        if i != self.current() {
+            self.anchor = None;
+        }
+        self.focus = Some(i.min(self.pages.len() - 1))
+    }
+    pub fn focus_at(&mut self, x: i32, y: i32) {
+        if self.layout.paired
+            && let Some(i) = self.hit_page(x, y)
+        {
+            self.focus_page(i);
+        }
+    }
     pub fn position(&self) -> Position {
         let i = self.current();
-        let p = self.pages[i];
+        let (w, h) = self.row_size(i);
         Position {
             page: i + 1,
-            in_page: ((self.y + i64::from(self.gap) - p.y) as f64 / p.h as f64).clamp(0., 1.),
-            center_x: 0.5 + self.page_pan(i) as f64 / p.w as f64,
+            in_page: self
+                .anchor
+                .unwrap_or_else(|| ((self.y - self.top(i)) as f64 / h as f64).clamp(0., 1.)),
+            anchored: self.anchor.is_some(),
+            center_x: 0.5 + self.page_pan(i) as f64 / w as f64,
             zoom: self.zoom,
             rotation: self.rot,
             at_end: self.y >= self.max_y && self.max_y > 0,
@@ -189,26 +371,28 @@ impl View {
         (100. * (s.page as f64 - 1. + s.in_page) / self.pages.len() as f64).clamp(0., 99.9)
     }
     fn top(&self, i: usize) -> i64 {
-        let p = self.pages[i];
-        let pad = if self.zoom == Zoom::Page || self.pages.len() == 1 {
-            ((self.area.h - p.h) / 2).max(self.gap)
-        } else {
-            self.gap
-        };
-        p.y - pad as i64
+        self.pages[i].y - i64::from(self.padding(self.row_size(i).1))
     }
     pub fn restore(&mut self, pos: Position) {
         let i = pos.page.saturating_sub(1).min(self.pages.len() - 1);
-        let p = self.pages[i];
-        let y = if pos.at_end && pos.page == self.pages.len() {
+        let (w, h) = self.row_size(i);
+        let anchor = pos.anchored && h + 2 * self.gap <= self.area.h;
+        let y = if anchor {
+            self.top(i)
+        } else if pos.at_end && !pos.anchored && self.spread(i).end == self.pages.len() {
             self.max_y
         } else {
-            self.top(i) + (pos.in_page.clamp(0., 1.) * p.h as f64).round() as i64
+            self.top(i) + (pos.in_page.clamp(0., 1.) * h as f64).round() as i64
         };
         self.scroll(
             y,
-            ((pos.center_x.clamp(0., 1.) - 0.5) * p.w as f64).round() as i32,
+            ((pos.center_x.clamp(0., 1.) - 0.5) * w as f64).round() as i32,
         );
+        self.focus = Some(i);
+        self.anchor = anchor.then_some(pos.in_page.clamp(0., 1.));
+        if self.rect(i).intersect(self.area).w == 0 {
+            self.reveal_x(i);
+        }
     }
     pub fn resize(&mut self, area: Box2, dpi: f64) {
         if area != self.area || self.dpi != dpi {
@@ -220,16 +404,69 @@ impl View {
         }
     }
     pub fn scroll(&mut self, y: i64, x: i32) {
-        self.y = y.clamp(0, self.max_y);
-        self.pan = x.clamp(-self.max_pan, self.max_pan)
+        let next = y.clamp(0, self.max_y);
+        if self.y != next {
+            self.anchor = None;
+            self.focus = self
+                .focus
+                .filter(|&i| self.spread(i).start == self.page_at(next + i64::from(self.gap)));
+        }
+        self.y = next;
+        self.pan = x.clamp(-self.max_pan, self.max_pan);
+        if self.layout.paired {
+            let i = self.current();
+            if self.rect(i).intersect(self.area).w == 0 {
+                self.anchor = None;
+                self.focus = self
+                    .spread(i)
+                    .find(|&j| self.rect(j).intersect(self.area).w > 0);
+            }
+        }
     }
     pub fn go(&mut self, page: usize) {
-        self.scroll(self.top(page.min(self.pages.len() - 1)), 0)
+        self.anchor = None;
+        let i = page.min(self.pages.len() - 1);
+        self.scroll(self.top(i), 0);
+        self.focus = Some(i);
+        self.reveal_x(i);
+    }
+    fn reveal_x(&mut self, i: usize) {
+        if self.spread(i).len() == 2 && self.row_size(i).0 > self.area.w {
+            let r = self.rect(i);
+            let x = r.x + r.w / 2 - self.area.x - self.area.w / 2;
+            self.pan = (self.pan + x).clamp(-self.max_pan, self.max_pan);
+        }
+    }
+    pub fn turn(&mut self, steps: i32) {
+        let row = self.row_index(self.current());
+        let next = row
+            .saturating_add_signed(steps as isize)
+            .min(self.row_count() - 1);
+        if next != row {
+            self.go(self.first_in_row(next));
+        }
+    }
+    pub fn seek(&mut self, fraction: f64) {
+        let f = fraction.clamp(0., 1.);
+        if f >= 1. {
+            self.go(self.pages.len() - 1);
+            self.scroll(self.max_y, self.pan);
+        } else {
+            let p = f * self.pages.len() as f64;
+            let i = p as usize;
+            self.go(i);
+            if self.zoom != Zoom::Page {
+                self.scroll(
+                    self.y + (self.row_size(i).1 as f64 * p.fract()) as i64,
+                    self.pan,
+                )
+            }
+        }
     }
     pub fn zoom_at(&mut self, zoom: Zoom, point: Option<(i32, i32)>) {
         let pos = self.position();
         let (x, y) = point.unwrap_or((self.area.x + self.area.w / 2, self.area.y + self.gap));
-        let i = self.page_at(self.y + i64::from(y - self.area.y));
+        let i = self.nearest_page(x, y);
         let old = self.rect(i);
         let u = f64::from(x - old.x) / f64::from(old.w);
         let v = f64::from(y - old.y) / f64::from(old.h);
@@ -242,20 +479,23 @@ impl View {
             self.restore(Position {
                 at_end: false,
                 ..pos
-            })
+            });
         } else {
             let r = self.rect(i);
             self.scroll(
                 self.pages[i].y + (v * r.h as f64).round() as i64 - i64::from(y - self.area.y),
                 r.x + (u * r.w as f64).round() as i32 - x,
             );
+            if self.layout.paired && self.rect(i).intersect(self.area).h > 0 {
+                self.focus = Some(i);
+            }
         }
     }
     pub fn rotate(&mut self) {
         let page = self.current();
         self.rot = (self.rot + 1) % 4;
         self.rebuild();
-        self.go(page)
+        self.go(page);
     }
     pub fn visible(&self) -> std::ops::Range<usize> {
         self.page_at(self.y)

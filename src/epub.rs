@@ -1,7 +1,7 @@
 //! Paginated, reflowable EPUB. Each page is indexed by its first source byte.
 //! Reading anchors survive font, viewport and DPI changes.
 use crate::{
-    history::{Position, Zoom},
+    history::{Position, ReadingLayout, Zoom},
     pdf::{Chapter, Event, Info, Task},
     publication::Publication,
     selection::{Direction, PageText},
@@ -71,12 +71,19 @@ pub struct Spec {
     h: i32,
     dpi: i32,
     dark: bool,
+    pub paired: bool,
 }
 impl Spec {
-    pub fn new(area: Box2, scale: f64, font: &ReaderFont, dark: bool) -> Self {
+    pub fn new(area: Box2, scale: f64, font: &ReaderFont, dark: bool, dual: bool) -> Self {
+        let width = (area.w - 2 * (24. * scale) as i32).max(80);
+        let column = (width - crate::view::gutter(scale)) / 2;
+        // Keep about ten ideographs per column at the selected point size.
+        let min_col = (232.0f64.max(font.points as f64 * 96. / 72. * 11.) * scale).round() as i32;
+        let paired = dual && column >= min_col;
         Self {
             font: font.clone(),
-            w: (area.w - 2 * (24. * scale) as i32).max(80),
+            w: if paired { column } else { width },
+            paired,
             h: (area.h - 2 * (14. * scale).round() as i32).max(50),
             dpi: (96. * scale).round() as i32,
             dark,
@@ -93,11 +100,19 @@ impl Spec {
     }
 }
 pub struct Map {
+    pub has_cover: bool,
     pub spec: Spec,
     starts: Vec<usize>,
     anchor: Option<(usize, usize)>,
 }
 impl Map {
+    pub fn effective(&self, requested: ReadingLayout) -> ReadingLayout {
+        ReadingLayout {
+            paired: self.spec.paired,
+            cover: requested.cover && self.has_cover,
+            rtl: requested.rtl,
+        }
+    }
     fn page(&self, offset: usize) -> usize {
         self.starts
             .partition_point(|o| *o <= offset)
@@ -195,6 +210,7 @@ impl<'a> Layout<'a> {
             }
         };
         let mut map = Map {
+            has_cover: book.has_cover,
             spec: spec.clone(),
             starts: vec![],
             anchor: None,
@@ -457,7 +473,7 @@ pub fn work(
                     texts.clear();
                     search = None;
                 }
-                Task::Draw(d) => draws = d.into(),
+                Task::Draw { tiles, .. } => draws = tiles.into(),
                 Task::Text(t) => texts = t.into(),
                 Task::Find(q) => search = q,
             }

@@ -7,6 +7,7 @@ mod find;
 #[cfg(any(windows, test))]
 mod font_dialog;
 mod history;
+mod layout_menu;
 mod pdf;
 mod publication;
 mod selection;

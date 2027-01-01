@@ -737,6 +737,14 @@ fn image_only_pdf_has_no_copyable_text() {
 }
 
 pub fn epub_fixture(v3: bool) -> Vec<u8> {
+    epub_with_cover(v3, false)
+}
+fn epub_with_cover(v3: bool, cover: bool) -> Vec<u8> {
+    let first = if cover {
+        r#"<itemref idref="img"/>"#
+    } else {
+        ""
+    };
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(Cursor::new(vec![]));
@@ -763,7 +771,7 @@ pub fn epub_fixture(v3: bool) -> Vec<u8> {
         add("OEBPS/toc.ncx",r#"<!DOCTYPE ncx PUBLIC "ncx" "ncx.dtd"><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap><navPoint><navLabel><text>第一章　海风</text></navLabel><content src="Text/start.xhtml"/><navPoint><navLabel><text>码头</text></navLabel><content src="Text/start.xhtml#pier"/></navPoint></navPoint><navPoint><navLabel><text>第二章　归途</text></navLabel><content src="Text/end.xhtml"/></navPoint></navMap></ncx>"#.as_bytes());
         r#"<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#
     };
-    add("OEBPS/package.opf",format!(r#"<package xmlns="http://www.idpf.org/2007/opf" version="{}"><manifest>{nav}<item id="a" href="Text/start.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/end.xhtml" media-type="application/xhtml+xml"/><item id="img" href="Images/ill%20a.png" media-type="image/png"/></manifest><spine toc="toc"><itemref idref="a"/><itemref idref="b"/></spine></package>"#,if v3{"3.0"}else{"2.0"}).as_bytes());
+    add("OEBPS/package.opf",format!(r#"<package xmlns="http://www.idpf.org/2007/opf" version="{}"><manifest>{nav}<item id="a" href="Text/start.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/end.xhtml" media-type="application/xhtml+xml"/><item id="img" href="Images/ill%20a.png" media-type="image/png"/></manifest><spine toc="toc">{first}<itemref idref="a"/><itemref idref="b"/></spine></package>"#,if v3{"3.0"}else{"2.0"}).as_bytes());
     let story = "<p>清晨六点，我沿着海岸走到旧码头。天还没有完全亮，卖咖啡的小店已经开了门。店主把纸杯递给我，指了指海上的一条白线。</p><p>“那是从岛上回来的第一班船。”他说。</p><p>潮水慢慢退去，木桩上露出一圈青苔。风里有盐和烘焙的香味，我在长椅上坐下，把昨天没有读完的书翻到折角的那一页。</p><p>船靠岸的时候，阳光刚好越过防波堤。一位穿浅蓝衬衫的老人推着自行车走过，后座绑着一只藤箱，箱盖上露出两片绿叶。</p>";
     add("OEBPS/Text/start.xhtml",format!(r#"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title>海岸</title><style>unsearchable</style></head><body><h1>第一章　海风</h1>{}<h2 id="pier">码头</h2><p>Sea&nbsp;Breeze<br/>慢慢读。</p><img src="../Images/ill%20a.png"/></body></html>"#,story.repeat(12)).as_bytes());
     add("OEBPS/Text/end.xhtml",r#"<html><body><h1>第二章　归途</h1><script>unsearchable</script><p>风停了，灯塔亮了。</p></body></html>"#.as_bytes());
@@ -1287,4 +1295,428 @@ fn tips_stay_in_bounds_and_never_take_mouse_input() {
         assert!(Target::at(&a, &layout, a.w / 2, a.h / 2).is_none());
         a.dark = !a.dark;
     }
+}
+
+#[test]
+fn spreads_group_every_page_once_in_both_directions() {
+    for n in 1..=10 {
+        for cover in [false, true] {
+            for rtl in [false, true] {
+                let mut v = View::with_layout(
+                    vec![(510., 720.); n],
+                    bx(65, 47, 1141, 790),
+                    1.25,
+                    Position {
+                        zoom: Zoom::Page,
+                        ..Default::default()
+                    },
+                    ReadingLayout {
+                        paired: true,
+                        cover,
+                        rtl,
+                    },
+                );
+                let mut i = 0;
+                let mut starts = vec![];
+                while i < n {
+                    let end = if cover && i == 0 { 1 } else { (i + 2).min(n) };
+                    starts.push(i);
+                    assert_eq!(v.current(), i);
+                    assert_eq!(v.spread(i), i..end);
+                    assert_eq!(
+                        v.tiles().iter().map(|t| t.page).collect::<Vec<_>>(),
+                        (i..end).collect::<Vec<_>>()
+                    );
+                    let r = v.rect(i);
+                    if end == i + 1 {
+                        assert!((r.x + r.right() - 2 * v.area.x - v.area.w).abs() <= 1);
+                    } else {
+                        let q = v.rect(i + 1);
+                        assert_eq!(v.spread(i + 1), i..end);
+                        assert_eq!(r.x > q.x, rtl);
+                        assert_eq!(r.y, q.y);
+                        assert_eq!(r.x.max(q.x) - r.right().min(q.right()), gutter(1.25));
+                        assert_eq!(v.hit_page(r.right().min(q.right()) + 2, r.y + 80), None);
+                        assert_eq!(v.hit_page(q.x + 12, q.y + 12), Some(i + 1));
+                    }
+                    v.turn(1);
+                    i = end;
+                }
+                assert_eq!(v.progress(), 100.);
+                for &j in starts.iter().rev() {
+                    assert_eq!(v.current(), j);
+                    v.turn(-1);
+                }
+                assert_eq!(v.current(), 0);
+                v.seek(1.);
+                assert_eq!(v.current(), n - 1);
+                assert_eq!(v.progress(), 100.);
+            }
+        }
+    }
+}
+#[test]
+fn mixed_spreads_scale_rotate_and_anchor_on_the_pointed_page() {
+    let mut v = View::with_layout(
+        vec![(480., 800.), (720., 320.), (500., 700.), (510., 720.)],
+        bx(63, 48, 1050, 722),
+        1.,
+        Position::default(),
+        ReadingLayout {
+            paired: true,
+            cover: false,
+            rtl: false,
+        },
+    );
+    for _ in 0..4 {
+        let (p, q) = (v.rect(0), v.rect(1));
+        assert!(p.bottom().max(q.bottom()) < v.rect(2).y);
+        let (a, b) = if v.rot % 2 == 0 {
+            (480., 720.)
+        } else {
+            (800., 320.)
+        };
+        assert!((p.w as f64 / a - q.w as f64 / b).abs() < 0.004);
+        assert_eq!(v.page_at(v.pages[0].y + i64::from(p.h.max(q.h) - 1)), 0);
+        v.rotate();
+    }
+    let r = v.rect(1);
+    let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+    v.zoom_at(Zoom::Percent(330.), Some((x, y)));
+    let q = v.rect(1);
+    assert_eq!(v.hit_page(x, y), Some(1));
+    assert!((x - q.x - q.w / 2).abs() <= 4 && (y - q.y - q.h / 2).abs() <= 4);
+    assert!(v.tiles().iter().all(|t| t.page == 1));
+    let pos = v.position();
+    v.resize(bx(20, 30, 670, 522), 1.);
+    assert_eq!(v.current(), 1);
+    assert!((v.position().in_page - pos.in_page).abs() < 0.002);
+    v.zoom_at(Zoom::Page, None);
+    v.set_layout(ReadingLayout::default());
+    assert_eq!(v.current(), 1);
+    assert_eq!(v.rect(1).intersect(v.area), v.rect(1));
+}
+#[test]
+fn pdf_spreads_select_search_and_reopen_the_second_page() {
+    let d = Temp::new();
+    let h = d.0.join("history.json");
+    let f = d.0.join("spread.pdf");
+    let mut a = App::new(h.clone(), false);
+    a.resize(1080, 820, 1.);
+    loaded(&mut a, f.clone(), sample(8));
+    a.act(Action::FitPage);
+    a.act(Action::TogglePair);
+    a.act(Action::Next);
+    for rtl in [false, true] {
+        a.act(Action::Direction(rtl));
+        wait(&mut a);
+        assert_eq!(a.arrow(!rtl), Action::Next);
+        assert_eq!(a.arrow(rtl), Action::Prev);
+        let b = a.book.as_mut().unwrap();
+        assert_eq!(b.view.page_label(), "2–3");
+        let edge = b.view.rect(1).right().min(b.view.rect(2).right());
+        b.select_at(edge + 3, 200, true);
+        select_point(&mut a, 2, 209., 131., false);
+        assert!(
+            !a.book
+                .as_ref()
+                .unwrap()
+                .selection
+                .as_ref()
+                .unwrap()
+                .has_range()
+        );
+        select_point(&mut a, 1, 22., 131., true);
+        select_point(&mut a, 2, 209., 131., false);
+        assert_eq!(selected(&mut a).unwrap(), "Paper 00002\r\nPaper 00003");
+    }
+    a.act(Action::Find);
+    a.search("PAPER 00003".into(), false);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.view.current(), 2);
+    let rect = b.hit_rects()[0];
+    assert_eq!(b.view.hit_page(rect.x + 1, rect.y + 1), Some(2));
+    a.act(Action::History);
+    let mut a = App::new(h, false);
+    a.open(f, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.view.current(), 2);
+    assert!(b.view.rtl() && b.layout.cover);
+    a.act(Action::TogglePair);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 2);
+    a.act(Action::Cover);
+    assert_eq!(a.book.as_ref().unwrap().view.page_label(), "3–4");
+    loaded(&mut a, d.0.join("new.pdf"), sample(2));
+    assert_eq!(a.book.as_ref().unwrap().layout, ReadingLayout::default());
+}
+#[test]
+fn resize_and_fast_flipping_reuse_a_bounded_pdf_cache() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    loaded(&mut a, d.0.join("long.pdf"), sample(300));
+    a.act(Action::TogglePair);
+    a.act(Action::FitPage);
+    a.act(Action::Next);
+    for i in 0..125 {
+        a.resize(820 + 2 * i, 580 + i, 1.);
+    }
+    wait(&mut a);
+    for i in (1..300).step_by(18) {
+        a.act(Action::Jump(i));
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(b.used <= CACHE);
+        assert!(b.tiles.iter().all(|t| b.view.spread(i).contains(&t.page)));
+        assert!(
+            b.tiles
+                .iter()
+                .all(|t| b.cache.iter().any(|(key, pic)| key == t && pic.is_some()))
+        );
+    }
+}
+
+#[test]
+fn two_columns_reflow_around_the_same_text_and_remember_the_choice() {
+    let t = Temp::new();
+    let file = t.0.join("story.epub");
+    let history = t.0.join("history.json");
+    let mut a = App::new(history.clone(), false);
+    a.resize(1040, 740, 1.);
+    loaded(&mut a, file.clone(), epub_fixture(true));
+    a.act(Action::Jump(3));
+    let initial = a.book.as_ref().unwrap().record();
+    a.act(Action::TogglePair);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.layout.paired && !b.view.layout.cover);
+    assert!(!crate::layout_menu::options(b).contains(&Action::Cover));
+    assert!(b.view.pages.len() > initial.pages);
+    assert_eq!(b.record().epub_offset, initial.epub_offset);
+    assert_eq!(b.tiles.len(), 2);
+    let first = b.view.spread(b.view.current()).start;
+    a.act(Action::Direction(true));
+    assert!(a.book.as_ref().unwrap().requested.is_none());
+    a.wheel(430, 200, 3., false, false);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(b.view.current(), first + 2);
+    assert!(b.view.rect(first + 2).x > b.view.rect(first + 3).x);
+    let anchor = b.record().epub_offset;
+    a.resize(630, 570, 1.);
+    a.act(Action::Sidebar);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(!b.view.layout.paired && b.layout.paired);
+    assert_eq!(b.record().epub_offset, anchor);
+    assert_eq!(a.arrow(true), Action::Next);
+    a.act(Action::History);
+    let mut a = App::new(history, false);
+    a.resize(1040, 740, 1.);
+    a.open(file, String::new(), || {});
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.rtl());
+    assert_eq!(b.record().epub_offset, anchor);
+    a.set_font(crate::epub::ReaderFont {
+        points: 36,
+        ..Default::default()
+    });
+    wait(&mut a);
+    assert!(!a.book.as_ref().unwrap().view.layout.paired);
+    a.act(Action::Actual);
+    a.act(Action::TogglePair);
+    a.act(Action::TogglePair);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.rtl());
+    assert_eq!(b.record().epub_offset, anchor);
+    a.act(Action::Find);
+    a.search("灯塔".into(), false);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    let last = b.view.pages.len() - 1;
+    assert_eq!(b.view.current(), last);
+    assert_eq!(b.toc.last().unwrap().page, last);
+    assert_eq!(b.hit.as_ref().unwrap().page, last);
+    assert_eq!(b.view.progress(), 100.);
+}
+#[test]
+fn epub_cover_is_optional_and_preserves_the_first_chapter() {
+    let t = Temp::new();
+    for v3 in [false, true] {
+        let mut a = App::new(t.0.join(format!("history{v3}.json")), false);
+        a.resize(960, 680, 1.);
+        loaded(
+            &mut a,
+            t.0.join(format!("cover{v3}.epub")),
+            epub_with_cover(v3, true),
+        );
+        a.act(Action::Pair(true));
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(crate::layout_menu::options(b).contains(&Action::Cover));
+        assert_eq!(b.view.spread(0), 0..1);
+        assert_eq!(b.tiles.len(), 1);
+        assert_eq!(b.toc[0].page, 1);
+        a.act(Action::Next);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.spread(b.view.current()), 1..3);
+        let anchor = b.record().epub_offset;
+        a.act(Action::Cover);
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.spread(b.view.current()), 0..2);
+        assert_eq!(b.record().epub_offset, anchor);
+    }
+}
+#[test]
+fn layout_menu_owns_hits_in_both_themes_at_minimum_size() {
+    let t = Temp::new();
+    let mut a = App::new(t.0.join("history.json"), false);
+    loaded(&mut a, t.0.join("spread.pdf"), sample(15));
+    a.act(Action::Pair(true));
+    a.act(Action::Jump(2));
+    a.act(Action::PageLayout);
+    for dpi in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+        a.resize((524. * dpi) as i32, (350. * dpi) as i32, dpi);
+        a.act(Action::Theme);
+        assert_eq!(a.panel, Panel::Layout);
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let l = crate::ui::render(&a, &mut buf);
+        let anchor = l.rect(Action::PageLayout);
+        assert!(anchor.w >= a.d(22));
+        assert_eq!(
+            l.at(anchor.x + anchor.w / 2, anchor.y + anchor.h / 2),
+            Action::PageLayout
+        );
+        let menu = crate::layout_menu::render(&a, &mut buf, anchor);
+        for &act in crate::layout_menu::options(a.book.as_ref().unwrap()) {
+            let r = menu.rect(act);
+            assert!(r.w > 0 && r.right() <= a.w && r.y >= anchor.bottom() && r.bottom() < a.h);
+            assert_eq!(menu.at(r.x + r.w / 2, r.y + r.h / 2), act);
+        }
+        assert_eq!(menu.at(a.w - 1, a.h - 1), Action::Cancel);
+    }
+    a.act(Action::Cancel);
+    assert_eq!(a.panel, Panel::None);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 2);
+}
+
+#[test]
+fn pdf_switch_and_reopen_keep_in_page_anchor_until_the_reader_moves() {
+    let area = bx(0, 50, 1024, 824);
+    let dims = vec![(540., 740.); 8];
+    let mut v = View::new(
+        dims.clone(),
+        area,
+        1.,
+        Position {
+            page: 3,
+            in_page: 0.39,
+            ..Default::default()
+        },
+    );
+    let before = v.position();
+    let paired = ReadingLayout {
+        paired: true,
+        ..Default::default()
+    };
+    v.set_layout(paired);
+    assert_eq!(v.current(), 2);
+    assert_eq!(v.rect(2).intersect(area), v.rect(2));
+    let record = serde_json::to_string(&v.position()).unwrap();
+    let mut v = View::with_layout(
+        dims,
+        area,
+        1.,
+        serde_json::from_str(&record).unwrap(),
+        paired,
+    );
+    assert_eq!(v.rect(2).intersect(area), v.rect(2));
+    v.set_layout(ReadingLayout::default());
+    assert_eq!(v.current(), 2);
+    assert!((v.position().in_page - before.in_page).abs() < 0.001);
+    v.set_layout(paired);
+    let r = v.rect(1);
+    v.focus_at(r.x + 10, r.y + 10);
+    assert_eq!(v.current(), 1);
+    assert_eq!(v.position().in_page, 0.);
+    v.turn(1);
+    v.set_layout(ReadingLayout::default());
+    assert_eq!(v.current(), 3);
+    assert_eq!(v.position().in_page, 0.);
+}
+
+#[test]
+fn epub_copy_across_rtl_columns_and_reflow_again_after_a_jump() {
+    let d = Temp::new();
+    let mut a = App::new(d.0.join("history.json"), false);
+    a.resize(920, 660, 1.);
+    loaded(&mut a, d.0.join("columns.epub"), epub_fixture(true));
+    a.act(Action::Direction(true));
+    wait(&mut a);
+    let v = &a.book.as_ref().unwrap().view;
+    let left = v.rect(1);
+    let right = v.rect(0);
+    let b = a.book.as_mut().unwrap();
+    b.select_at(right.x + 2, right.y + 2, true);
+    b.select_at(left.right() - 2, left.bottom() - 2, false);
+    let text = selected(&mut a).unwrap();
+    assert!(text.starts_with("第一章"));
+    assert!(text.contains("清晨六点"));
+    assert!(text.chars().count() > 350);
+    a.act(Action::Jump(3));
+    let offset = a.book.as_ref().unwrap().record().epub_offset;
+    for (w, h, scale) in [(755, 610, 1.), (1216, 912, 1.5), (910, 728, 1.25)] {
+        a.resize(w, h, scale);
+    }
+    a.act(Action::Plus);
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert!(b.view.rtl());
+    assert!(!b.selection.as_ref().unwrap().has_range());
+    assert_eq!(b.record().epub_offset, offset);
+}
+
+#[test]
+fn layout_preferences_survive_two_writers_removal_and_clear() {
+    let d = Temp::new();
+    let path = d.0.join("history.json");
+    let mut a = Library::new(path.clone());
+    let mut b = Library::new(path.clone());
+    let first = Entry {
+        path: "one.pdf".into(),
+        layout: ReadingLayout {
+            paired: true,
+            cover: true,
+            rtl: true,
+        },
+        ..Default::default()
+    };
+    let second = Entry {
+        path: "two.epub".into(),
+        layout: ReadingLayout {
+            paired: true,
+            cover: false,
+            rtl: false,
+        },
+        ..Default::default()
+    };
+    a.edit(Change::Book(first.clone()));
+    b.edit(Change::Book(second.clone()));
+    b.flush().unwrap();
+    a.flush().unwrap();
+    for entry in [&first, &second] {
+        assert_eq!(a.data.find(&entry.path).unwrap().layout, entry.layout);
+    }
+    b.edit(Change::Remove(first.path.clone()));
+    b.flush().unwrap();
+    assert_eq!(b.data.recent.len(), 1);
+    assert_eq!(b.data.recent[0].layout, second.layout);
+    a.edit(Change::Clear);
+    a.flush().unwrap();
+    assert!(History::read(&path).unwrap().recent.is_empty());
 }

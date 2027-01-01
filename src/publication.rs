@@ -15,6 +15,7 @@ pub struct Block {
     pub chapter: bool,
 }
 pub struct Publication {
+    pub has_cover: bool,
     archive: std::cell::RefCell<Archive>,
     pub blocks: Vec<Block>,
     pub toc: Vec<(String, usize, usize)>, // title, source offset, nesting
@@ -393,6 +394,16 @@ impl Publication {
             .ok_or(INVALID)?;
         let opf = xml(&mut archive, &root, &mut bytes)?;
         let package = parse(&opf)?;
+        let cover_id = package
+            .descendants()
+            .find(|n| n.has_tag_name("meta") && n.attribute("name") == Some("cover"))
+            .and_then(|n| n.attribute("content"));
+        let mut cover_image = None;
+        let cover_path = package
+            .descendants()
+            .find(|n| n.has_tag_name("reference") && n.attribute("type") == Some("cover"))
+            .and_then(|n| n.attribute("href"))
+            .and_then(|href| resolve(&root, href));
         let mut items = HashMap::new();
         let mut nav = None;
         let mut ncx = None;
@@ -404,6 +415,13 @@ impl Publication {
                 continue;
             };
             let kind = item.attribute("media-type").unwrap_or_default();
+            if Some(id) == cover_id
+                || item
+                    .attribute("properties")
+                    .is_some_and(|s| s.split_whitespace().any(|p| p == "cover-image"))
+            {
+                cover_image = Some(href.clone());
+            }
             if item
                 .attribute("properties")
                 .is_some_and(|x| x.split_whitespace().any(|p| p == "nav"))
@@ -433,11 +451,17 @@ impl Publication {
             builder.targets.insert(target.clone(), usize::MAX);
         }
         let mut fallback = vec![];
+        let mut has_cover = false;
         for item in spine.children().filter(|n| n.has_tag_name("itemref")) {
             let Some((path, kind)) = item.attribute("idref").and_then(|id| items.get(id)) else {
                 continue;
             };
             let offset = builder.loc;
+            let is_cover = cover_path.as_deref().and_then(|p| p.split('#').next())
+                == Some(path.as_str())
+                || item
+                    .attribute("idref")
+                    .is_some_and(|id| id.eq_ignore_ascii_case("cover"));
             builder.targets.insert(path.clone(), offset);
             builder.chapter = true;
             if kind.starts_with("image/") && *kind != "image/svg+xml" {
@@ -449,6 +473,16 @@ impl Publication {
                     .descendants()
                     .find(|n| n.has_tag_name("body"))
                     .unwrap_or_else(|| document.root_element());
+                if offset == 0
+                    && body.descendants().any(|n| {
+                        n.attributes().any(|attr| {
+                            attr.name() == "type"
+                                && attr.value().split_whitespace().any(|s| s == "cover")
+                        })
+                    })
+                {
+                    has_cover = true;
+                }
                 builder.walk(body, path, false, 0)?;
                 builder.flush(false);
                 if builder.loc > offset {
@@ -460,6 +494,15 @@ impl Publication {
                         .unwrap_or_else(|| format!("第 {} 节", fallback.len() + 1));
                     fallback.push((title, offset, 0));
                 }
+            }
+            if offset == 0 && !builder.blocks.is_empty() {
+                let first = &builder.blocks[0];
+                // Do not insert a new page: legacy source offsets stay stable.
+                has_cover = first.image
+                    && (has_cover
+                        || is_cover
+                        || builder.blocks.len() == 1
+                        || cover_image.as_deref() == first.data.split('#').next());
             }
         }
         if builder.blocks.is_empty() {
@@ -486,6 +529,7 @@ impl Publication {
         }
         Ok(Self {
             archive: archive.into(),
+            has_cover,
             blocks: builder.blocks,
             toc,
         })

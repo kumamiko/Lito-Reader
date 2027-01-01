@@ -45,6 +45,14 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         Sidebar if a.sidebar => ("收起目录", "Ctrl + B"),
         Sidebar => ("打开目录", "Ctrl + B"),
         Go => ("跳转到指定页", "Ctrl + G"),
+        PageLayout if a.is_epub() => ("阅读布局 · 单栏或双栏", "Ctrl + L"),
+        PageLayout => ("阅读布局 · 单页或双页", "Ctrl + L"),
+        Prev if a.book.as_ref().is_some_and(|b| b.view.layout.paired) => {
+            ("上一组", if a.arrow(true) == Prev { "→" } else { "←" })
+        }
+        Next if a.book.as_ref().is_some_and(|b| b.view.layout.paired) => {
+            ("下一组", if a.arrow(true) == Next { "→" } else { "←" })
+        }
         Prev => ("上一页", "←"),
         Next => ("下一页", "→"),
         Plus if a.is_epub() => ("增大字号", "Ctrl + 加号"),
@@ -78,7 +86,7 @@ pub struct Target {
 
 impl Target {
     pub fn at(app: &App, layout: &Layout, x: i32, y: i32) -> Option<Self> {
-        if app.controls_hidden || app.opening.is_some() {
+        if app.controls_hidden || app.opening.is_some() || app.panel == Panel::Layout {
             return None;
         }
         let &(action_rect, action) = layout.zones.iter().rev().find(|(r, _)| r.contains(x, y))?;
