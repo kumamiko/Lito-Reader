@@ -532,10 +532,19 @@ fn config_preserves_foreign_json() {
     let tmp = Temp::new();
     let p = tmp.0.join("config.json");
     let cfg = Config::default();
-    cfg.write(&p).unwrap();
+    cfg.save_on_exit(&p, &Config::default()).unwrap();
     for original in [b"{".as_slice(), br#"{"application":"other"}"#.as_slice()] {
         fs::write(&p, original).unwrap();
-        assert!(cfg.write(&p).is_err());
+        assert!(
+            cfg.save_on_exit(
+                &p,
+                &Config {
+                    dark: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&p).unwrap(), original)
     }
 }
@@ -891,7 +900,7 @@ fn epub_reflow_anchor_font_and_config_roundtrip() {
     );
     a.act(Action::History);
     c.epub_font = a.epub_font.clone();
-    c.write(&cfg).unwrap();
+    c.save_on_exit(&cfg, &Config::default()).unwrap();
     assert_eq!(Config::read(&cfg).epub_font, c.epub_font);
     let mut a = App::new(hist, false);
     a.open(path, String::new(), key);
@@ -2856,6 +2865,158 @@ fn bookmark_window(t: &Temp, name: &str, bytes: Vec<u8>) -> App {
     wait(&mut a);
     assert!(a.book.is_some(), "{}", a.notice);
     a
+}
+
+// Stamp the file in the past so even a same-byte rewrite is observable on
+// filesystems with coarse timestamp resolution.
+fn stamp_for_write_check(path: &std::path::Path) -> std::time::SystemTime {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946684800))
+        .unwrap();
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn checkpoints_write_only_a_visit_or_changed_reading_state() {
+    assert_eq!(CHECKPOINT_MS, 300_000);
+    let t = Temp::new();
+    let history = t.0.join("history.json");
+    let config = t.0.join("config.json");
+    let mut a = bookmark_window(&t, "reading.pdf", sample(9));
+    a.act(Action::Theme);
+    a.resize(1030, 720, 1.);
+    a.act(Action::Jump(3));
+    a.act(Action::ToggleBookmark);
+    assert!(t.0.join("bookmarks.json").exists());
+    assert!(!history.exists() && !config.exists());
+    a.save();
+    let old = stamp_for_write_check(&history);
+    assert_eq!(History::read(&history).unwrap().recent[0].position.page, 4);
+    a.save();
+    a.act(Action::Next);
+    a.act(Action::Prev);
+    a.save();
+    assert_eq!(fs::metadata(&history).unwrap().modified().unwrap(), old);
+    a.act(Action::Plus);
+    a.change(|v| v.scroll(v.y + 127, v.pan));
+    let expected = a.book.as_ref().unwrap().record();
+    assert_eq!(fs::metadata(&history).unwrap().modified().unwrap(), old);
+    a.save();
+    assert_ne!(fs::metadata(&history).unwrap().modified().unwrap(), old);
+    assert!(History::read(&history).unwrap().recent[0].same_reading(&expected));
+    let old = stamp_for_write_check(&history);
+    a.act(Action::History);
+    a.save();
+    assert_eq!(fs::metadata(&history).unwrap().modified().unwrap(), old);
+    assert!(!config.exists());
+}
+
+#[test]
+fn successful_switch_and_return_home_save_the_outgoing_book() {
+    let t = Temp::new();
+    let history = t.0.join("history.json");
+    let mut a = bookmark_window(&t, "first.pdf", sample(9));
+    a.act(Action::Jump(5));
+    a.open(t.0.join("missing.epub"), String::new(), || {});
+    wait(&mut a);
+    assert!(!history.exists());
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 5);
+    let path = t.0.join("next.epub");
+    fs::write(&path, epub_fixture(true)).unwrap();
+    a.open(path.clone(), String::new(), || {});
+    wait(&mut a);
+    let disk = History::read(&history).unwrap();
+    assert_eq!(disk.recent.len(), 1);
+    assert_eq!(disk.recent[0].position.page, 6);
+    a.act(Action::Select(1));
+    let offset = a.book.as_ref().unwrap().record().epub_offset;
+    assert!(offset.is_some_and(|o| o > 0));
+    a.act(Action::Plus);
+    wait(&mut a);
+    a.act(Action::History);
+    let disk = History::read(&history).unwrap();
+    assert_eq!(disk.recent.len(), 2);
+    assert_eq!(disk.find(&path).unwrap().epub_offset, offset);
+    assert!(!t.0.join("config.json").exists());
+}
+
+#[test]
+fn later_close_and_resize_do_not_supersede_newer_reading_actions() {
+    let t = Temp::new();
+    let history = t.0.join("history.json");
+    let mut first = bookmark_window(&t, "shared.pdf", sample(10));
+    let mut second = bookmark_window(&t, "shared.pdf", vec![]);
+    let mut idle = bookmark_window(&t, "shared.pdf", vec![]);
+    first.act(Action::Jump(6));
+    std::thread::sleep(Duration::from_millis(2));
+    second.act(Action::Jump(2));
+    second.save();
+    let old = stamp_for_write_check(&history);
+    first.resize(970, 670, 1.);
+    first.save();
+    idle.act(Action::History);
+    assert_eq!(fs::metadata(&history).unwrap().modified().unwrap(), old);
+    assert_eq!(History::read(&history).unwrap().recent[0].position.page, 3);
+    assert_eq!(first.lib.data.recent[0].position.page, 3);
+    first.act(Action::Jump(4));
+    first.act(Action::History);
+    assert_eq!(History::read(&history).unwrap().recent[0].position.page, 5);
+}
+
+#[test]
+fn failed_checkpoint_is_retried_without_further_navigation() {
+    let t = Temp::new();
+    let history = t.0.join("history.json");
+    let mut a = bookmark_window(&t, "retry.pdf", sample(7));
+    a.act(Action::Jump(3));
+    fs::write(&history, b"{").unwrap();
+    a.save();
+    assert!(a.write_error && a.lib.pending());
+    assert_eq!(fs::read(&history).unwrap(), b"{");
+    fs::remove_file(&history).unwrap();
+    a.save();
+    assert!(!a.write_error && !a.lib.pending());
+    assert_eq!(History::read(&history).unwrap().recent[0].position.page, 4);
+}
+
+#[test]
+fn exiting_windows_merge_only_their_own_settings() {
+    let t = Temp::new();
+    let path = t.0.join("config.json");
+    let original = Config {
+        width: 900,
+        height: 650,
+        dpi: 96,
+        ..Default::default()
+    };
+    original.save_on_exit(&path, &Config::default()).unwrap();
+    let mut style = original.clone();
+    style.dark = true;
+    style.epub_font.points = 21;
+    style.save_on_exit(&path, &original).unwrap();
+    let moved = Config {
+        x: -400,
+        y: 70,
+        width: 1024,
+        ..original.clone()
+    };
+    moved.save_on_exit(&path, &original).unwrap();
+    let old = stamp_for_write_check(&path);
+    original.save_on_exit(&path, &original).unwrap();
+    style.save_on_exit(&path, &original).unwrap();
+    let disk = Config::read(&path);
+    assert_eq!(
+        disk,
+        Config {
+            dark: true,
+            epub_font: style.epub_font,
+            ..moved
+        }
+    );
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
 }
 
 #[test]

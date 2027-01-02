@@ -82,6 +82,9 @@ pub struct Entry {
     pub pages: usize,
     pub progress: f64,
     pub updated: u64,
+    // Time of the reading action, not the later checkpoint or window close.
+    // Existing history files default to zero until the reader moves.
+    pub progress_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epub_offset: Option<usize>,
     #[serde(skip_serializing_if = "ReadingLayout::is_default")]
@@ -99,6 +102,26 @@ pub enum Change {
     Remove(PathBuf),
     Clear,
 }
+pub const CHECKPOINT_MS: u32 = 5 * 60 * 1000;
+
+impl Entry {
+    pub fn same_reading(&self, other: &Self) -> bool {
+        self.position == other.position
+            && self.epub_offset == other.epub_offset
+            && self.layout == other.layout
+            && self.pages == other.pages
+            && self.progress == other.progress
+    }
+}
+
+pub fn progress_time(previous: u64) -> u64 {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    micros.max(previous.saturating_add(1))
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -185,10 +208,23 @@ impl Library {
         #[cfg(windows)]
         let _guard = Guard::get(&self.path)?;
         let mut merged = History::read(&self.path)?;
+        let mut changed = false;
         for op in &self.pending {
-            merged.apply(op.clone())
+            // Two windows may checkpoint in the opposite order to the
+            // actual reading actions. Check under the lock, including retries.
+            if let Change::Book(entry) = op
+                && merged
+                    .find(&entry.path)
+                    .is_some_and(|saved| saved.progress_us > entry.progress_us)
+            {
+                continue;
+            }
+            merged.apply(op.clone());
+            changed = true;
         }
-        atomic(&self.path, &merged)?;
+        if changed {
+            atomic(&self.path, &merged)?;
+        }
         self.data = merged;
         self.pending.clear();
         Ok(())
@@ -277,18 +313,42 @@ impl Config {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
-    pub fn write(&self, path: &Path) -> io::Result<()> {
-        // In portable mode another program might own a same-named JSON
-        // file. A malformed or unrelated file must not be overwritten.
-        match fs::read(path) {
-            Ok(bytes) => {
-                let _: Self = serde_json::from_slice(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
+    pub fn save_on_exit(&self, path: &Path, original: &Self) -> io::Result<()> {
+        if self == original && path.try_exists()? {
+            return Ok(());
         }
-        atomic(path, self)
+        #[cfg(windows)]
+        let _guard = Guard::get(path)?;
+        // Keep settings changed by another instance when this window only
+        // moved. Reject unrelated or malformed portable files as before.
+        let latest: Self = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return atomic(path, self),
+            Err(e) => return Err(e),
+        };
+        let mut merged = self.clone();
+        if self.dark == original.dark {
+            merged.dark = latest.dark;
+        }
+        if self.epub_font == original.epub_font {
+            merged.epub_font = latest.epub_font.clone();
+        }
+        let geometry = |c: &Self| (c.x, c.y, c.width, c.height, c.dpi, c.maximized);
+        if geometry(self) == geometry(original) {
+            (
+                merged.x,
+                merged.y,
+                merged.width,
+                merged.height,
+                merged.dpi,
+                merged.maximized,
+            ) = geometry(&latest);
+        }
+        if merged != latest {
+            atomic(path, &merged)?;
+        }
+        Ok(())
     }
     pub fn place(&self, work: crate::view::Box2, dpi: u32) -> crate::view::Box2 {
         let saved = self.width >= 280 && self.height >= 200 && self.dpi >= 48;

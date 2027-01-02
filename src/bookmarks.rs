@@ -281,7 +281,11 @@ impl Book {
         Ok(ADDED)
     }
     pub fn remember(&mut self, before: Location) {
-        if !before.matches(self.location()) {
+        let after = self.location();
+        if before != after {
+            self.touch_progress();
+        }
+        if !before.matches(after) {
             Navigation::push(&mut self.navigation.past, before);
             self.navigation.future.clear();
         }
@@ -318,6 +322,7 @@ impl Book {
             if !current.matches(location) {
                 Navigation::push(dest, current);
                 self.restore_location(location);
+                self.touch_progress();
                 return true;
             }
         }

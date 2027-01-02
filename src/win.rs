@@ -47,7 +47,7 @@ use windows_sys::{
 const READY: u32 = WM_APP + 11;
 const PICK: u32 = WM_APP + 12;
 const FONTPICK: u32 = WM_APP + 13;
-const SAVE: usize = 1;
+const CHECKPOINT: usize = 1;
 const FLASH: usize = 2;
 const SELECT_SCROLL: usize = 3;
 const STARTUP: usize = 4;
@@ -326,12 +326,7 @@ impl Host {
         }
         let dpi = GetDpiForWindow(self.hwnd).max(96);
         self.update_icons(dpi);
-        let old = self.a.book.as_ref().map(|b| b.view.position());
         self.a.resize(w, h, dpi as f64 / 96.);
-        if old != self.a.book.as_ref().map(|b| b.view.position()) {
-            self.a.dirty = true;
-            SetTimer(self.hwnd, SAVE, 2600, None);
-        }
         if !self.edit.is_null() {
             self.place_edit()
         }
@@ -356,21 +351,16 @@ impl Host {
             }
         }
     }
-    unsafe fn save_config(&mut self) {
+    unsafe fn save_on_exit(&mut self) {
+        self.a.save();
         self.remember();
         self.cfg.dark = self.a.dark;
         self.cfg.epub_font = self.a.epub_font.clone();
-        if self.cfg != self.saved || !self.cfg_path.exists() {
-            if self.cfg.write(&self.cfg_path).is_ok() {
-                self.saved = self.cfg.clone()
-            } else {
-                self.a.notice = "窗口配置未保存，请检查 config.json 和目录写入权限。".into();
-            }
+        if self.cfg.save_on_exit(&self.cfg_path, &self.saved).is_ok() {
+            self.saved = self.cfg.clone();
+        } else {
+            self.a.notice = "窗口配置未保存，请检查 config.json 和目录写入权限。".into();
         }
-    }
-    unsafe fn save(&mut self) {
-        self.a.save();
-        self.save_config();
     }
     unsafe fn theme(&mut self) {
         let v = self.a.dark as u32;
@@ -446,7 +436,7 @@ impl Host {
         self.need_redraw = true;
         InvalidateRect(self.hwnd, null(), 0);
     }
-    unsafe fn refresh(&mut self, reset_delay: bool) {
+    unsafe fn refresh(&mut self) {
         if let Some(result) = self
             .a
             .book
@@ -486,13 +476,6 @@ impl Host {
         }
         if self.edit_mode != self.a.panel {
             self.sync_edit()
-        }
-        if reset_delay
-            && (self.a.dirty
-                || self.a.dark != self.saved.dark
-                || self.a.epub_font != self.saved.epub_font)
-        {
-            SetTimer(self.hwnd, SAVE, 2600, None);
         }
         if !self.a.notice.is_empty() {
             SetTimer(
@@ -584,7 +567,7 @@ impl Host {
         self.a.open(path, pass, move || {
             PostMessageW(handle as HWND, READY, 0, 0);
         });
-        self.refresh(true)
+        self.refresh()
     }
     unsafe fn place_edit(&mut self) {
         if self.edit.is_null() {
@@ -772,7 +755,7 @@ impl Host {
             let factor = if act == Plus { 1.15 } else { 1. / 1.15 };
             let next = Motion::zoom(&b.view, self.transition, factor, Option::None, now);
             self.transition_to(next, now);
-            self.refresh(true);
+            self.refresh();
             return;
         }
         self.stop_motion();
@@ -828,7 +811,7 @@ impl Host {
             }
             _ => self.a.act(act),
         }
-        self.refresh(true);
+        self.refresh();
     }
     unsafe fn key(&mut self, msg: &MSG, editing: bool) -> bool {
         self.dismiss_tip();
@@ -1036,7 +1019,7 @@ impl Host {
                     if msg.lParam & shortcuts::WAS_DOWN == 0 {
                         self.copy_sequence = GetClipboardSequenceNumber();
                         b.copy_selection();
-                        self.refresh(false);
+                        self.refresh();
                     }
                     return true;
                 }
@@ -1076,7 +1059,7 @@ impl Host {
                         v.scroll(v.y + dir * step, v.pan)
                     }
                 });
-                self.refresh(true);
+                self.refresh();
                 return true;
             }
             _ => return false,
@@ -1116,7 +1099,6 @@ impl Host {
             }
             Drag::Pan(sx, sy, px, py) => {
                 if self.a.pan_to(py + i64::from(sy - y), px + sx - x) {
-                    SetTimer(self.hwnd, SAVE, 2600, None);
                     self.redraw();
                 }
                 return;
@@ -1155,7 +1137,7 @@ impl Host {
                 }
             }
         }
-        self.refresh(true)
+        self.refresh()
     }
     unsafe fn press(&mut self, x: i32, y: i32) {
         let action = self.layout.at(x, y);
@@ -1175,7 +1157,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|b| b.view.current() != previous)
             {
-                self.refresh(true);
+                self.refresh();
             }
         }
         if self.a.panel == Panel::Search && matches!(action, Action::Canvas | Action::Select(_)) {
@@ -1322,7 +1304,7 @@ impl Host {
                     && self.a.picture().is_none() =>
             {
                 self.a.refresh_bookmarks();
-                self.refresh(false);
+                self.refresh();
                 return None;
             }
             WM_ACTIVATE if (w & 0xffff) == 0 && self.a.panel == Panel::Layout => {
@@ -1347,15 +1329,16 @@ impl Host {
                 self.remember()
             }
             WM_EXITSIZEMOVE => {
-                self.save_config();
+                self.remember();
                 self.redraw()
             }
-            WM_QUERYENDSESSION => {
-                self.save();
-                return Some(1);
+            WM_QUERYENDSESSION => return Some(1),
+            WM_ENDSESSION if w != 0 => {
+                self.save_on_exit();
+                return Some(0);
             }
             WM_CLOSE => {
-                self.save();
+                self.save_on_exit();
                 return None;
             }
             WM_DROPFILES => {
@@ -1380,24 +1363,23 @@ impl Host {
                     {
                         self.stop_motion();
                     }
-                    self.refresh(was_opening || self.a.dirty)
+                    self.refresh()
                 }
             }
             WM_TIMER if w == MOTION => {
                 if let Some(motion) = self.transition {
                     if !motion.step(&mut self.a, Instant::now()) {
                         self.stop_motion();
-                        if self.a.dirty {
-                            SetTimer(hwnd, SAVE, 2600, None);
-                        }
                     }
                     self.redraw();
                 }
             }
-            WM_TIMER if w == SAVE => {
-                KillTimer(hwnd, SAVE);
-                self.save();
-                self.redraw()
+            WM_TIMER if w == CHECKPOINT => {
+                let previous_error = self.a.write_error;
+                self.a.save();
+                if previous_error != self.a.write_error {
+                    self.redraw();
+                }
             }
             WM_TIMER if w == FLASH => {
                 KillTimer(hwnd, FLASH);
@@ -1425,7 +1407,7 @@ impl Host {
                     if let Some(b) = &mut self.a.book {
                         b.select_at(pt.x, pt.y, false);
                     }
-                    self.refresh(true);
+                    self.refresh();
                 }
             }
             WM_LBUTTONDOWN => {
@@ -1520,7 +1502,7 @@ impl Host {
                     if self.a.hover != Action::Canvas {
                         self.a.hover = Action::None;
                     }
-                    self.refresh(true);
+                    self.refresh();
                 }
             }
             _ => return None,
@@ -1535,6 +1517,7 @@ fn with_host<T>(f: impl FnOnce(&mut Host) -> T) -> Option<T> {
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_DESTROY => {
+            KillTimer(hwnd, CHECKPOINT);
             PostQuitMessage(0);
             return 0;
         }
@@ -1567,7 +1550,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             {
                 with_host(|h| {
                     h.a.set_font(font);
-                    h.refresh(true);
+                    h.refresh();
                 });
             }
             return 0;
@@ -1675,6 +1658,9 @@ pub fn run() {
         };
         state.update_icons(GetDpiForWindow(hwnd).max(96));
         HOST.with(|h| *h.borrow_mut() = Some(state));
+        // A fixed interval also protects long, uninterrupted scroll sessions.
+        // Neither the renderer nor input handlers reset the clock.
+        SetTimer(hwnd, CHECKPOINT, history::CHECKPOINT_MS, None);
         DragAcceptFiles(hwnd, 1);
         // Opening from Explorer starts in the hidden window at its final size.
         // Continue processing READY messages normally instead of blocking on I/O.

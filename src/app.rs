@@ -103,6 +103,10 @@ pub struct Book {
     pub marks: crate::bookmarks::Bookmarks,
     pub navigation: crate::bookmarks::Navigation,
     pub layout: ReadingLayout,
+    progress_us: u64,
+    // Last snapshot handed to the history queue for this open document.
+    // Failed writes stay queued there until a later checkpoint succeeds.
+    last_record: Option<Entry>,
     pub epub: Option<epub::Map>,
     pub picture: Option<crate::picture::Picture>,
     picture_id: u64,
@@ -261,6 +265,9 @@ impl Book {
         self.trim();
         visible
     }
+    pub(crate) fn touch_progress(&mut self) {
+        self.progress_us = progress_time(self.progress_us);
+    }
     pub fn record(&self) -> Entry {
         Entry {
             path: self.path.clone(),
@@ -268,6 +275,7 @@ impl Book {
             epub_offset: self.epub.as_ref().map(|m| m.offset(self.view.current())),
             pages: self.view.pages.len(),
             updated: now(),
+            progress_us: self.progress_us,
             position: self.view.position(),
             progress: (self.view.progress() * 100.).round() / 100.,
         }
@@ -389,7 +397,6 @@ pub struct App {
     pub layout_cursor: usize,
     pub panel: Panel,
     pub notice: String,
-    pub dirty: bool,
     pub write_error: bool,
 }
 impl App {
@@ -418,7 +425,6 @@ impl App {
             layout_cursor: 0,
             panel: Panel::None,
             notice: String::new(),
-            dirty: false,
             write_error: false,
         }
     }
@@ -657,12 +663,18 @@ impl App {
         self.relayout();
     }
     pub fn save(&mut self) {
-        if self.dirty
-            && let Some(b) = &self.book
-        {
-            self.lib.edit(Change::Book(b.record()));
+        // One new visit on open, then compare actual state, ignoring time.
+        // A no-op checkpoint does not touch the file or acquire its lock.
+        if let Some(b) = &mut self.book {
+            let current = b.record();
+            if b.last_record
+                .as_ref()
+                .is_none_or(|old| !old.same_reading(&current))
+            {
+                b.last_record = Some(current.clone());
+                self.lib.edit(Change::Book(current));
+            }
         }
-        self.dirty = false;
         self.write_error = self.lib.flush().is_err();
     }
     pub fn open(&mut self, path: PathBuf, password: String, wake: impl Fn() + Send + 'static) {
@@ -745,6 +757,8 @@ impl App {
                     let mut marks = crate::bookmarks::Bookmarks::new(&self.lib.path, &p.path);
                     let fault = marks.reload().err();
                     self.book = Some(Book {
+                        last_record: None,
+                        progress_us: saved.map_or(0, |entry| entry.progress_us),
                         marks,
                         navigation: Default::default(),
                         layout,
@@ -768,7 +782,6 @@ impl App {
                         selection: None,
                     });
                     self.relayout();
-                    self.dirty = true;
                     self.notice = fault.unwrap_or_default().into();
                 }
                 _ => (),
@@ -805,7 +818,6 @@ impl App {
                         b.used = 0;
                         b.selection = b.selection.take().map(|_| Selection::default());
                         b.refresh();
-                        self.dirty = true;
                     }
                     Event::BookmarkTitle(id, text) => {
                         if let Err(err) = b.marks.fill_title(id, &text) {
@@ -860,7 +872,6 @@ impl App {
                                 b.view.scroll(b.view.y + i64::from(dy), b.view.pan + dx);
                                 b.view.focus_page(h.page);
                             }
-                            self.dirty = true;
                             b.refresh();
                             b.remember(before);
                         } else {
@@ -912,7 +923,7 @@ impl App {
         let nearby =
             b.epub.is_none() && dy.abs() <= i64::from(b.view.area.h) && dx.abs() <= b.view.area.w;
         b.refresh_for(false, nearby.then_some((dx, dy)));
-        self.dirty = true;
+        b.touch_progress();
         true
     }
     pub fn change(&mut self, f: impl FnOnce(&mut View)) {
@@ -924,7 +935,7 @@ impl App {
             f(&mut b.view);
             b.refresh_for(defer, None);
             if before != b.view.position() {
-                self.dirty = true;
+                b.touch_progress();
             }
         }
     }
@@ -1034,6 +1045,7 @@ impl App {
                 if self.book.is_some() =>
             {
                 let b = self.book.as_mut().unwrap();
+                let previous = b.layout;
                 match action {
                     TogglePair => b.layout.paired = !b.layout.paired,
                     Pair(value) => b.layout.paired = value,
@@ -1053,7 +1065,9 @@ impl App {
                     _ => unreachable!(),
                 }
                 self.hover = None;
-                self.dirty = true;
+                if previous != b.layout {
+                    b.touch_progress();
+                }
                 self.wheel_delta = 0.;
                 self.panel(Panel::None);
                 if self.book.as_ref().is_some_and(|b| {
@@ -1215,7 +1229,6 @@ impl App {
                     .into();
                     return;
                 }
-                self.dirty = true;
                 self.wheel_delta = 0.;
                 self.reveal_side_row();
             }
@@ -1244,7 +1257,6 @@ impl App {
                     }
                     b.refresh();
                     b.remember(before);
-                    self.dirty = true;
                 }
             }
             Prev => self.change(|v| v.turn(-1)),
