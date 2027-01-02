@@ -6,6 +6,9 @@ use crate::{
 };
 use Action::*;
 pub fn render(app: &App, buf: &mut [u8]) -> Layout {
+    if let Some(pic) = app.picture() {
+        return crate::picture::render(app, pic, buf);
+    }
     let mut p = PaintUi::new(app, buf);
     let c = p.palette;
     let d = |n| app.d(n);
@@ -661,6 +664,18 @@ fn pages(p: &mut PaintUi, b: &Document) {
     let c = p.palette;
     for i in v.visible() {
         let r = v.rect(i);
+        if let Some(map) = &b.epub
+            && b.requested.is_none()
+            && b.selection.is_none()
+            && p.a.panel == Panel::None
+        {
+            for (key, rect) in map.illustrations(i, r) {
+                let visible = rect.intersect(a);
+                if visible.w > 0 && visible.h > 0 {
+                    p.zone(visible, Illustration(key));
+                }
+            }
+        }
         p.shadow(r, a, 2, 8);
         p.shadow(r, a, 1, 19);
         let missing = b.requested.is_some()

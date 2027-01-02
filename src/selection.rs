@@ -68,6 +68,14 @@ impl PageText {
         }
     }
     pub fn push(&mut self, ch: char, r: Rect, dir: Direction) {
+        self.add_cell(ch, r, dir, true);
+    }
+    // EPUB already has explicit spaces. Ruby and justification can add
+    // visual spacing between glyphs without changing the source string.
+    pub fn push_epub(&mut self, ch: char, r: Rect, dir: Direction) {
+        self.add_cell(ch, r, dir, false);
+    }
+    fn add_cell(&mut self, ch: char, r: Rect, dir: Direction, infer_spaces: bool) {
         if self.failed || ch.is_control() {
             return;
         }
@@ -88,7 +96,12 @@ impl PageText {
                 && delta >= -height * 0.35
                 && gap <= height * 1.6;
             // Some PDF producers place words with TJ spacing and no space glyph.
-            if join && gap > height * 0.17 && !prev.is_whitespace() && !ch.is_whitespace() {
+            if infer_spaces
+                && join
+                && gap > height * 0.17
+                && !prev.is_whitespace()
+                && !ch.is_whitespace()
+            {
                 self.cells.push((' ', b.union(r)));
             }
         }

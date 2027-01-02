@@ -12,6 +12,7 @@ mod layout_menu;
 #[cfg(any(windows, test))]
 mod motion;
 mod pdf;
+mod picture;
 mod preview;
 mod publication;
 mod selection;

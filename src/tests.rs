@@ -94,6 +94,7 @@ pub fn wait(a: &mut App) {
         if a.opening.is_none()
             && a.book.as_ref().is_none_or(|b| {
                 b.requested.is_none()
+                    && b.picture.as_ref().is_none_or(|p| p.image.is_some())
                     && !b.finding
                     && b.selection.as_ref().is_none_or(|s| s.idle())
                     && b.tiles.iter().all(|k| b.cache.iter().any(|(t, _)| k == t))
@@ -2687,5 +2688,159 @@ fn compact_history_clips_rows_and_scrolls_exactly_to_last_entry() {
         assert_eq!(last.h, m.row_height);
         assert_eq!(last.bottom() + a.d(4) + a.d(12), a.area().bottom());
         assert_eq!(layout.at(last.x + 2, last.bottom() - 2), Action::Book(26));
+    }
+}
+
+pub fn typography_fixture(row: &str, vertical: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    let mut original = zip::ZipArchive::new(Cursor::new(epub_fixture(true))).unwrap();
+    let mut w = zip::ZipWriter::new(Cursor::new(vec![]));
+    for i in 0..original.len() {
+        let part = original.by_index(i).unwrap();
+        if !part.name().contains("Text/") {
+            w.raw_copy_file(part).unwrap();
+        }
+    }
+    let mut add = |name: &str, data: &[u8]| {
+        w.start_file(name, SimpleFileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+    };
+    for (file, mode, text) in [
+        ("start", "horizontal-tb", row),
+        ("end", "vertical-rl", vertical),
+    ] {
+        add(&format!("OEBPS/Text/{file}.xhtml"),format!(r#"<html><head><link rel="stylesheet" href="../Styles/book.css"/></head><body style="writing-mode:{mode}">{text}</body></html>"#).as_bytes());
+    }
+    add(
+        "OEBPS/Styles/book.css",
+        br#"
+        @font-face {font-family:'Logo'; src: url('../Fonts/test%20face.ttf') format('truetype')}
+        @font-face {font-family:'Logo'; font-weight:700; src:url(../Fonts/bad.otf)}
+        .logo {font-family:'Logo',sans-serif;color:#067853}
+        h2,p {margin:0; font-size:1em;line-height:1.5}
+        img {width:38%}
+    "#,
+    );
+    // Original test font with four square-advance glyphs, L I T O.
+    add(
+        "OEBPS/Fonts/test face.ttf",
+        include_bytes!("../tests/fixtures/letters.ttf"),
+    );
+    add("OEBPS/Fonts/bad.otf", b"incomplete");
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn ruby_never_changes_source_offsets_search_or_copied_text() {
+    use crate::publication::Publication;
+    let t = Temp::new();
+    let path = t.0.join("reading.epub");
+    let mut a = App::new(t.0.join("history.json"), false);
+    let row = "<p>新<ruby>橋<rp>（</rp><rt>はしばし</rt><rp>）</rp></ruby>駅</p><p><ruby><rb>東</rb><rb>京</rb><rt>とう</rt><rt>きょう</rt></ruby><ruby>町<rt style='display:none'>まち</rt></ruby></p>";
+    let column = "<p>第12章<ruby>海辺<rt>うみべ</rt></ruby>ABC</p>";
+    loaded(&mut a, path.clone(), typography_fixture(row, column));
+    let rich = Publication::open(&path, true).unwrap();
+    let plain = Publication::open(&path, false).unwrap();
+    assert_eq!(rich.blocks.len(), plain.blocks.len());
+    for (r, p) in rich.blocks.iter().zip(&plain.blocks) {
+        assert_eq!((&r.data, r.start), (&p.data, p.start));
+        assert!(p.ruby.is_empty());
+    }
+    assert_eq!(rich.blocks[0].data, "新橋駅");
+    let second = &rich.blocks[1];
+    assert_eq!(
+        second
+            .ruby
+            .iter()
+            .map(|r| (&second.data[r.start..r.end], r.text.as_str()))
+            .collect::<Vec<_>>(),
+        [("東", "とう"), ("京", "きょう")]
+    );
+    a.search("はしばし".into(), false);
+    wait(&mut a);
+    assert!(a.book.as_ref().unwrap().hit.is_none());
+    let hit = epub_hit(&mut a, "新橋駅");
+    let (start, end) = (hit.boxes[0], *hit.boxes.last().unwrap());
+    select_point(&mut a, 0, start.x0 + 1., start.center().y, true);
+    select_point(&mut a, 0, end.x1 - 1., end.center().y, false);
+    assert_eq!(selected(&mut a).unwrap(), "新橋駅");
+    let hit = epub_hit(&mut a, "第12章海辺ABC");
+    let (start, end) = (hit.boxes[0], *hit.boxes.last().unwrap());
+    select_point(&mut a, hit.page, start.center().x, start.y0 + 1., true);
+    select_point(&mut a, hit.page, end.center().x, end.y1 - 1., false);
+    assert_eq!(selected(&mut a).unwrap(), "第12章海辺ABC");
+}
+
+#[test]
+fn illustration_preview_uses_original_and_keeps_location() {
+    for original in [true, false] {
+        let t = Temp::new();
+        let mut a = App::new(t.0.join("history.json"), false);
+        a.resize(950, 630, 1.);
+        loaded(
+            &mut a,
+            t.0.join("picture.epub"),
+            typography_fixture("<img src='../Images/ill%20a.png'/>", "<p>海</p>"),
+        );
+        a.act(Action::Original(original));
+        a.act(Action::Pair(true));
+        wait(&mut a);
+        let mut buf = vec![0; (a.w * a.h * 4) as usize];
+        let l = crate::ui::render(&a, &mut buf);
+        assert!(
+            !l.zones
+                .iter()
+                .any(|(_, z)| matches!(z, Action::Illustration(_)))
+        );
+        a.act(Action::TextMode);
+        let l = crate::ui::render(&a, &mut buf);
+        let (r, action) = *l
+            .zones
+            .iter()
+            .find(|(_, z)| matches!(z, Action::Illustration(_)))
+            .unwrap();
+        assert_eq!(l.at(r.x + r.w / 2, r.y + r.h / 2), action);
+        assert!(r.w.abs_diff(r.h) <= 1);
+        let location = |a: &App| {
+            let b = a.book.as_ref().unwrap();
+            let map = b.epub.as_ref().unwrap();
+            (
+                b.view.current(),
+                map.offset(b.view.current()),
+                map.spec.font.points,
+                b.view.progress(),
+            )
+        };
+        let saved = location(&a);
+        a.act(action);
+        let first = a.picture().unwrap().id;
+        a.act(Action::Cancel);
+        a.act(action);
+        assert_ne!(a.picture().unwrap().id, first);
+        wait(&mut a);
+        let bounds = crate::picture::area(&a);
+        let pic = a.picture().unwrap();
+        assert_eq!(pic.image.as_ref().unwrap().width(), 2);
+        let old = pic.rect(bounds);
+        let l = crate::ui::render(&a, &mut buf);
+        assert_eq!(l.at(a.w / 2, a.h / 2), Action::PictureArea);
+        assert!(l.rect(Action::FitPage).w > 0);
+        let center = ((a.h / 2 * a.w + a.w / 2) * 4) as usize;
+        assert_eq!(buf[center..center + 4], [26, 126, 244, 255]);
+        let anchor = old.y + old.h / 4;
+        a.wheel(a.w / 2, anchor, -3., false, false);
+        let new = a.picture().unwrap().rect(bounds);
+        assert!(new.h > old.h);
+        assert!((new.y + new.h / 4 - anchor).abs() <= 1);
+        a.picture_mut().unwrap().pan(bounds, 0, 2000);
+        assert_eq!(a.picture().unwrap().rect(bounds).y, bounds.y);
+        a.act(Action::Actual);
+        assert_eq!(a.picture().unwrap().rect(bounds).w, 2);
+        a.act(Action::FitPage);
+        assert_eq!(a.picture().unwrap().rect(bounds), old);
+        a.act(Action::Cancel);
+        assert!(a.picture().is_none());
+        assert_eq!(location(&a), saved);
     }
 }

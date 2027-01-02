@@ -1,10 +1,13 @@
 //! Metrics and drawing are obtained from the same font on the document thread.
-use crate::epub::Line;
+use crate::epub::{Line, Orientation};
+mod embedded;
 use crate::view::Tile;
+pub use embedded::Font;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Face {
     pub family: String,
+    pub embedded: Option<std::rc::Rc<str>>,
     pub size: i32,
     pub weight: i32,
     pub italic: bool,
@@ -32,6 +35,21 @@ fn upright(c: char) -> char {
         '【' => '︻',
         '】' => '︼',
         '…' => '︙',
+        '〔' => '︹',
+        '〕' => '︺',
+        '［' => '﹇',
+        '］' => '﹈',
+        '｛' => '︷',
+        '｝' => '︸',
+        '(' => '︵',
+        ')' => '︶',
+        '!' => '︕',
+        '?' => '︖',
+        ',' => '︐',
+        ':' => '︓',
+        ';' => '︔',
+        '–' => '︲',
+        '＿' => '︳',
         '—' | 'ー' => '︱',
         _ => c,
     }
@@ -59,7 +77,7 @@ fn ink(line: &Line, dark: bool) -> u32 {
 }
 
 #[cfg(windows)]
-pub use native::Font;
+use native::Font as System;
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -161,7 +179,7 @@ mod native {
                     let face = line.face as usize;
                     SelectObject(dc, self.fonts[face]);
                     SetTextColor(dc, ink(line, dark).swap_bytes() >> 8);
-                    if line.vertical {
+                    if line.orientation == Orientation::Column {
                         let mut y = line.y - t.y;
                         let mut small = [0; 2];
                         for c in line.text.chars() {
@@ -172,13 +190,51 @@ mod native {
                     } else {
                         wide.clear();
                         wide.extend(line.text.encode_utf16());
-                        TextOutW(
-                            dc,
-                            line.x - t.x,
-                            line.y - t.y,
-                            wide.as_ptr(),
-                            wide.len() as i32,
-                        );
+                        let (x, y) = (line.x - t.x, line.y - t.y);
+                        if line.orientation == Orientation::Row {
+                            TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32);
+                        } else {
+                            // A quarter turn for Latin runs, or two horizontal
+                            // digits fitted to one vertical typographic square.
+                            let em = self.sizes[face] as f32;
+                            let transform = if line.orientation == Orientation::Sideways {
+                                XFORM {
+                                    eM11: 0.,
+                                    eM12: 1.,
+                                    eM21: -1.,
+                                    eM22: 0.,
+                                    eDx: x as f32 + em * 1.1,
+                                    eDy: y as f32,
+                                }
+                            } else {
+                                let mut extent = SIZE { cx: 0, cy: 0 };
+                                GetTextExtentPoint32W(
+                                    dc,
+                                    wide.as_ptr(),
+                                    wide.len() as i32,
+                                    &mut extent,
+                                );
+                                let scale = (em / extent.cx.max(1) as f32).min(1.);
+                                XFORM {
+                                    eM11: scale,
+                                    eM12: 0.,
+                                    eM21: 0.,
+                                    eM22: 1.,
+                                    eDx: x as f32 + (em - extent.cx as f32 * scale) / 2.,
+                                    eDy: y as f32 - em * 0.1,
+                                }
+                            };
+                            let saved = SaveDC(dc);
+                            if saved != 0 {
+                                SetGraphicsMode(dc, GM_ADVANCED);
+                                if SetWorldTransform(dc, &transform) != 0 {
+                                    TextOutW(dc, 0, 0, wide.as_ptr(), wide.len() as i32);
+                                } else {
+                                    TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32);
+                                }
+                                RestoreDC(dc, saved);
+                            }
+                        }
                     }
                 }
                 SelectObject(dc, old);
@@ -205,7 +261,7 @@ mod native {
 }
 // Host-side regression tests use the system's Cairo backend. Never linked on Windows.
 #[cfg(all(not(windows), test))]
-pub use proof::Font;
+use proof::Font as System;
 #[cfg(all(not(windows), test))]
 mod proof {
     use super::*;
@@ -230,6 +286,11 @@ mod proof {
         fn cairo_set_source_rgb(ctx: P, r: f64, g: f64, b: f64);
         fn cairo_text_extents(ctx: P, str: *const i8, ext: *mut f64);
         fn cairo_show_text(ctx: P, str: *const i8);
+        fn cairo_save(ctx: P);
+        fn cairo_restore(ctx: P);
+        fn cairo_translate(ctx: P, x: f64, y: f64);
+        fn cairo_rotate(ctx: P, angle: f64);
+        fn cairo_scale(ctx: P, x: f64, y: f64);
     }
     pub struct Font {
         dc: P,
@@ -244,7 +305,12 @@ mod proof {
                 let faces = faces
                     .iter()
                     .map(|face| {
-                        let family = match face.family.split(',').next().unwrap_or_default() {
+                        let fallback = if face.embedded.is_some() {
+                            face.family.split(',').nth(1).unwrap_or(&faces[0].family)
+                        } else {
+                            face.family.split(',').next().unwrap_or_default()
+                        };
+                        let family = match fallback {
                             "Microsoft YaHei" | "微软雅黑" | "SimHei" | "黑体" => {
                                 "Noto Sans CJK SC"
                             }
@@ -292,7 +358,7 @@ mod proof {
                     self.select(dc, line.face);
                     let face = &self.faces[line.face as usize].1;
                     let px = face.size;
-                    if line.vertical {
+                    if line.orientation == Orientation::Column {
                         let mut y = line.y - t.y;
                         for c in line.text.chars() {
                             let mut bytes = [0u8; 5];
@@ -302,8 +368,27 @@ mod proof {
                             y += px;
                         }
                     } else {
-                        cairo_move_to(dc, (line.x - t.x) as f64, (line.y - t.y + px) as f64);
-                        cairo_show_text(dc, CString::new(line.text).unwrap().as_ptr());
+                        let text = CString::new(line.text).unwrap();
+                        cairo_save(dc);
+                        cairo_translate(dc, (line.x - t.x) as f64, (line.y - t.y) as f64);
+                        let em = px as f64;
+                        match line.orientation {
+                            Orientation::Sideways => {
+                                cairo_translate(dc, em * 1.1, 0.);
+                                cairo_rotate(dc, std::f64::consts::FRAC_PI_2);
+                            }
+                            Orientation::Pair => {
+                                let mut ex = [0.; 6];
+                                cairo_text_extents(dc, text.as_ptr(), ex.as_mut_ptr());
+                                let scale = (em / ex[4].max(1.)).min(1.);
+                                cairo_translate(dc, (em - scale * ex[4]) / 2., -em * 0.1);
+                                cairo_scale(dc, scale, 1.);
+                            }
+                            _ => (),
+                        }
+                        cairo_move_to(dc, 0., em);
+                        cairo_show_text(dc, text.as_ptr());
+                        cairo_restore(dc);
                     }
                 }
                 cairo_destroy(dc);
@@ -319,9 +404,9 @@ mod proof {
     }
 }
 #[cfg(all(not(windows), not(test)))]
-pub struct Font;
+struct System;
 #[cfg(all(not(windows), not(test)))]
-impl Font {
+impl System {
     pub fn new(_: &[Face]) -> Self {
         Self
     }

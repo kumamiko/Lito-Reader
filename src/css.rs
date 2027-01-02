@@ -63,6 +63,8 @@ pub enum Writing {
 pub struct Style {
     pub size: f32,
     pub family: Option<Rc<str>>,
+    pub embedded: Option<Rc<str>>,
+    pub keep_next: bool,
     pub weight: Option<i32>,
     pub italic: Option<bool>,
     pub underline: bool,
@@ -86,6 +88,8 @@ impl Default for Style {
         Self {
             size: 1.,
             family: None,
+            embedded: None,
+            keep_next: false,
             weight: None,
             italic: None,
             underline: false,
@@ -191,6 +195,7 @@ impl Style {
             max_width: None,
             before: false,
             after: false,
+            keep_next: false,
             ..self.clone()
         };
         match tag {
@@ -202,10 +207,16 @@ impl Style {
                     _ => 1.08,
                 };
                 s.weight = Some(700);
+                s.keep_next = true;
                 s.indent = Length::default();
                 s.line = 1.42;
                 s.margin[0] = Length::em(0.6);
                 s.margin[2] = Length::em(0.8);
+            }
+            "rt" => {
+                s.size *= 0.5;
+                s.weight = Some(400);
+                s.underline = false;
             }
             "strong" | "b" | "th" => s.weight = Some(700),
             "em" | "i" | "cite" => s.italic = Some(true),
@@ -363,6 +374,7 @@ impl Style {
                 self.before = matches!(v, "always" | "page" | "left" | "right" | "column")
             }
             "page-break-after" | "break-after" => {
+                self.keep_next = matches!(v, "avoid" | "avoid-page");
                 self.after = matches!(v, "always" | "page" | "left" | "right" | "column")
             }
             "display" | "visibility" => {
@@ -533,13 +545,57 @@ fn declarations(src: &str) -> Vec<Declaration> {
         })
         .collect()
 }
+struct FontRule {
+    family: String,
+    weight: i32,
+    italic: bool,
+    path: Rc<str>,
+}
+impl FontRule {
+    fn parse(body: &str, base: &str) -> Option<Self> {
+        let decls = declarations(body);
+        let value = |key: &str| {
+            decls
+                .iter()
+                .rev()
+                .find(|d| d.name == key)
+                .map(|d| d.value.as_str())
+        };
+        let family = value("font-family")?.trim_matches(['\'', '"']).to_string();
+        let weight = match value("font-weight") {
+            Some("bold") => 700,
+            Some(n) => n.parse::<i32>().unwrap_or(400).clamp(1, 1000),
+            _ => 400,
+        };
+        let italic = matches!(value("font-style"), Some("italic" | "oblique"));
+        let path = value("src")?.split("url(").skip(1).find_map(|part| {
+            let url = part.split_once(')')?.0.trim().trim_matches(['\'', '"']);
+            let file = crate::publication::resolve(base, url)?;
+            let file = file.split('#').next()?;
+            if file.to_ascii_lowercase().ends_with(".woff2")
+                || file.to_ascii_lowercase().ends_with(".woff")
+            {
+                return None;
+            }
+            Some(Rc::from(file))
+        })?;
+        Some(Self {
+            family,
+            weight,
+            italic,
+            path,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Sheet {
+    fonts: Vec<FontRule>,
     rules: Vec<Rule>,
     keys: HashMap<String, Vec<usize>>,
 }
 impl Sheet {
-    pub fn parse(src: &str) -> Self {
+    pub fn parse(src: &str, base: &str) -> Self {
         let mut out = Self::default();
         let mut input = String::new();
         let mut tail = src;
@@ -548,10 +604,10 @@ impl Sheet {
             tail = after.split_once("*/").map(|(_, t)| t).unwrap_or_default();
         }
         input.push_str(tail);
-        out.parse_blocks(&input, 0);
+        out.parse_blocks(&input, 0, base);
         out
     }
-    fn parse_blocks(&mut self, mut s: &str, depth: u8) {
+    fn parse_blocks(&mut self, mut s: &str, depth: u8, base: &str) {
         if depth > 4 {
             return;
         }
@@ -579,9 +635,16 @@ impl Sheet {
             s = &body[end + 1..];
             let group = head.rsplit(';').next().unwrap_or("").trim();
             let body = &body[..end];
+            if group.eq_ignore_ascii_case("@font-face")
+                && self.fonts.len() < 64
+                && let Some(font) = FontRule::parse(body, base)
+            {
+                self.fonts.push(font);
+                continue;
+            }
             if group.starts_with('@') {
                 if matches!(group, "@media all" | "@media screen" | "@media only screen") {
-                    self.parse_blocks(body, depth + 1);
+                    self.parse_blocks(body, depth + 1, base);
                 }
                 continue;
             }
@@ -676,7 +739,23 @@ impl Styles {
                 style.paper = style.background.take();
             }
         }
-        style.size = style.size.clamp(0.45, 5.);
+        style.size = style.size.clamp(if tag == "rt" { 0.3 } else { 0.45 }, 5.);
+        // Resolve each face while its chapter's sheets are in scope. Only
+        // referenced names are retained, never the font binary or the CSS.
+        if let Some(names) = &style.family {
+            let weight = style.weight.unwrap_or(400);
+            let italic = style.italic.unwrap_or(false);
+            style.embedded = names.split(',').find_map(|name| {
+                self.sheets
+                    .iter()
+                    .rev()
+                    .flat_map(|sheet| sheet.fonts.iter().rev())
+                    .filter(|f| f.family.eq_ignore_ascii_case(name))
+                    .min_by_key(|f| (f.italic != italic, (f.weight - weight).abs()))
+                    .map(|f| f.path.clone())
+            });
+        }
+
         if &style == base {
             return parent;
         }

@@ -244,6 +244,7 @@ unsafe fn draw_labels(dc: HDC, fonts: &mut HashMap<(i32, bool), HFONT>, layout: 
 
 #[derive(Clone, Copy)]
 enum Drag {
+    Picture(i32, i32),
     Pan(i32, i32, i32, i64),
     Text,
     Thumb(i32),
@@ -821,6 +822,19 @@ impl Host {
         }
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
+        if self.a.picture().is_some() && msg.message == WM_KEYDOWN {
+            match key {
+                VK_ESCAPE | VK_RETURN => self.execute(Cancel),
+                VK_OEM_PLUS | VK_ADD => self.execute(Plus),
+                VK_OEM_MINUS | VK_SUBTRACT => self.execute(Minus),
+                VK_0 | VK_NUMPAD0 => self.execute(FitPage),
+                VK_1 | VK_NUMPAD1 => self.execute(Actual),
+                VK_F11 if msg.lParam & shortcuts::WAS_DOWN == 0 => self.execute(Full),
+                VK_O if ctrl => self.execute(Open),
+                _ => (),
+            }
+            return true;
+        }
         if self.a.panel == Panel::Layout && msg.message == WM_KEYDOWN {
             let options = crate::layout_menu::options(self.a.book.as_ref().unwrap());
             match key {
@@ -1049,6 +1063,18 @@ impl Host {
     unsafe fn drag(&mut self, x: i32, y: i32) {
         let Some(drag) = self.drag else { return };
         match drag {
+            Drag::Picture(sx, sy) => {
+                let area = crate::picture::area(&self.a);
+                if let Some(pic) = self.a.picture_mut() {
+                    let delta = (x - sx, y - sy);
+                    self.drag = Some(Drag::Picture(x, y));
+                    if delta != (0, 0) {
+                        pic.pan(area, delta.0, delta.1);
+                        self.redraw();
+                    }
+                }
+                return;
+            }
             Drag::Text => {
                 if let Some(b) = self.a.book.as_mut()
                     && b.selection.is_some()
@@ -1132,6 +1158,7 @@ impl Host {
             SetFocus(self.hwnd);
         }
         self.drag = match action {
+            Action::PictureArea => Some(Drag::Picture(x, y)),
             Action::Canvas
                 if self.a.book.as_ref().is_some_and(|b| b.selection.is_some())
                     && self.a.panel != Panel::Password =>
@@ -1217,6 +1244,7 @@ impl Host {
             {
                 IDC_IBEAM
             }
+            Action::PictureArea => IDC_HAND,
             Action::None | Action::Canvas | Action::Thumb | Action::Track => IDC_ARROW,
             _ => IDC_HAND,
         };
@@ -1367,7 +1395,7 @@ impl Host {
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse(l);
-                if matches!(self.drag, Some(Drag::Pan(..))) {
+                if matches!(self.drag, Some(Drag::Pan(..) | Drag::Picture(..))) {
                     self.drag(x, y);
                 }
                 if matches!(self.drag, Some(Drag::Text)) {

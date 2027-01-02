@@ -16,7 +16,14 @@ pub struct Span {
     pub start: usize,
     pub style: u16,
 }
+pub struct Ruby {
+    pub start: usize,
+    pub end: usize,
+    pub style: u16,
+    pub text: String,
+}
 pub struct Block {
+    pub ruby: Box<[Ruby]>,
     pub style: u16,
     pub spans: Box<[Span]>,
     pub data: String,
@@ -155,7 +162,7 @@ fn decode(s: &str) -> Option<String> {
     }
     String::from_utf8(output).ok()
 }
-fn resolve(base: &str, href: &str) -> Option<String> {
+pub(crate) fn resolve(base: &str, href: &str) -> Option<String> {
     let (file, fragment) = href.trim().split_once('#').unwrap_or((href.trim(), ""));
     let file = decode(file.split('?').next()?)?;
     if file.contains([':', '\\', '\0'])
@@ -279,7 +286,7 @@ impl Sheets {
                 if let Some(css) = node.text()
                     && css.len() <= 512 * 1024
                 {
-                    styles.sheets.push(Rc::new(Sheet::parse(css)));
+                    styles.sheets.push(Rc::new(Sheet::parse(css, base)));
                 }
                 continue;
             }
@@ -306,7 +313,7 @@ impl Sheets {
             let Ok(css) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let sheet = Rc::new(Sheet::parse(css.trim_start_matches('\u{feff}')));
+            let sheet = Rc::new(Sheet::parse(css.trim_start_matches('\u{feff}'), &name));
             styles.sheets.push(sheet.clone());
             self.linked.insert(name, sheet);
         }
@@ -317,6 +324,8 @@ struct Builder {
     styles: Option<Styles>,
     paragraph: u16,
     spans: Vec<Span>,
+    ruby: Vec<Ruby>,
+    ruby_count: usize,
     span_count: usize,
     blocks: Vec<Block>,
     loc: usize,
@@ -329,9 +338,11 @@ impl Builder {
     fn push(&mut self, data: String, heading: bool, image: bool) {
         let start = self.loc;
         self.loc += if image { 1 } else { data.len() + 1 };
+        self.ruby.retain(|r| r.end <= data.len());
         self.spans.retain(|span| span.start < data.len());
         let spans = std::mem::take(&mut self.spans).into_boxed_slice();
         self.blocks.push(Block {
+            ruby: std::mem::take(&mut self.ruby).into_boxed_slice(),
             style: self.paragraph,
             spans,
             data,
@@ -352,6 +363,7 @@ impl Builder {
             self.push(line, heading, false);
         } else {
             self.spans.clear();
+            self.ruby.clear();
         }
     }
     fn walk(
@@ -399,6 +411,7 @@ impl Builder {
                 | "style"
                 | "head"
                 | "rt"
+                | "rtc"
                 | "rp"
                 | "noscript"
                 | "audio"
@@ -466,8 +479,59 @@ impl Builder {
             if matches!(tag, "td" | "th") && !self.buffer.is_empty() {
                 self.buffer.push('　');
             }
+            // Readings annotate an existing byte range. They never change the
+            // normalized text, search results, clipboard or saved locations.
+            let mut from = self.buffer.len();
+            let mut bases = std::collections::VecDeque::new();
+            let paired = tag == "ruby"
+                && n.children().filter(|x| x.has_tag_name("rt")).count() > 1
+                && n.children().filter(|x| x.has_tag_name("rb")).count()
+                    == n.children().filter(|x| x.has_tag_name("rt")).count();
             for child in n.children() {
+                let start = self.buffer.len();
+                if tag == "ruby"
+                    && child.has_tag_name("rt")
+                    && let Some(styles) = &mut self.styles
+                {
+                    let (begin, end) = bases.pop_front().unwrap_or((from, start));
+                    from = start;
+                    if begin >= end
+                        || end > start
+                        || !self.buffer.is_char_boundary(begin)
+                        || !self.buffer.is_char_boundary(end)
+                        || end - begin > 512
+                        || self.ruby_count >= 200_000
+                        || self.ruby.last().is_some_and(|r| r.end > begin)
+                    {
+                        continue;
+                    }
+                    let range = &self.buffer[begin..end];
+                    let begin = begin + range.len() - range.trim_start_matches(' ').len();
+                    let end = end - (range.len() - range.trim_end_matches(' ').len());
+                    if begin >= end {
+                        continue;
+                    }
+                    let rt = styles.child(child, style);
+                    let note = label(child);
+                    if !note.is_empty()
+                        && note.len() <= 512
+                        && !styles.items[rt as usize].hidden
+                        && !child.has_attribute("hidden")
+                    {
+                        self.ruby.push(Ruby {
+                            start: begin,
+                            end,
+                            style: rt,
+                            text: note,
+                        });
+                        self.ruby_count += 1;
+                    }
+                    continue;
+                }
                 self.walk(child, base, heading || title, depth + 1, style)?;
+                if paired && child.has_tag_name("rb") {
+                    bases.push_back((start, self.buffer.len()));
+                }
             }
         }
         if boundary {
@@ -689,6 +753,9 @@ impl Publication {
             return None;
         };
         (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w as i32, h as i32))
+    }
+    pub fn font(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        read(&mut self.archive.borrow_mut(), name, limit).ok()
     }
     pub fn image(&self, index: usize) -> Option<Vec<u8>> {
         let name = self.blocks.get(index)?.data.split('#').next()?;

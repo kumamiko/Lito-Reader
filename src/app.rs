@@ -61,6 +61,9 @@ pub enum Action {
     Submit,
     Backward,
     Canvas,
+    Illustration(usize),
+    PictureArea,
+    PictureBackdrop,
     Thumb,
     Track,
     Progress,
@@ -90,6 +93,8 @@ impl Panel {
 pub struct Book {
     pub layout: ReadingLayout,
     pub epub: Option<epub::Map>,
+    pub picture: Option<crate::picture::Picture>,
+    picture_id: u64,
     pub requested: Option<Spec>,
     pub worker: Worker,
     pub path: PathBuf,
@@ -425,6 +430,12 @@ impl App {
     pub fn is_epub(&self) -> bool {
         self.book.as_ref().is_some_and(|b| b.epub.is_some())
     }
+    pub fn picture(&self) -> Option<&crate::picture::Picture> {
+        self.book.as_ref()?.picture.as_ref()
+    }
+    pub fn picture_mut(&mut self) -> Option<&mut crate::picture::Picture> {
+        self.book.as_mut()?.picture.as_mut()
+    }
     pub fn first_frame_ready(&self) -> bool {
         // A password prompt or an error must be shown as soon as it arrives.
         self.opening.is_none()
@@ -636,6 +647,9 @@ impl App {
         self.write_error = self.lib.flush().is_err();
     }
     pub fn open(&mut self, path: PathBuf, password: String, wake: impl Fn() + Send + 'static) {
+        if let Some(b) = &mut self.book {
+            b.picture = None;
+        }
         let path = std::path::absolute(&path).unwrap_or(path);
         self.opening = None;
         if !epub::is_epub(&path)
@@ -712,6 +726,8 @@ impl App {
                         layout,
                         worker: p.worker,
                         epub: info.epub,
+                        picture: None,
+                        picture_id: 0,
                         requested: None,
                         path: p.path,
                         view,
@@ -766,6 +782,18 @@ impl App {
                         b.selection = b.selection.take().map(|_| Selection::default());
                         b.refresh();
                         self.dirty = true;
+                    }
+                    Event::Picture(id, image) => {
+                        if let Some(picture) = &mut b.picture
+                            && picture.id == id
+                        {
+                            if image.is_some() {
+                                picture.image = image;
+                            } else {
+                                b.picture = None;
+                                self.notice = "无法显示插图，格式不受支持或文件已损坏。".into();
+                            }
+                        }
                     }
                     Event::Text(index, page) => {
                         if let Some(s) = &mut b.selection {
@@ -888,7 +916,41 @@ impl App {
     pub fn act(&mut self, action: Action) {
         use Action::*;
         self.notice.clear();
+        let area = crate::picture::area(self);
+        if let Some(pic) = self.picture_mut() {
+            match action {
+                Cancel | PictureBackdrop => {
+                    self.book.as_mut().unwrap().picture = Option::None;
+                    self.hover = None;
+                }
+                Plus | Minus => pic.zoom(
+                    area,
+                    if action == Plus { 1.2 } else { 1. / 1.2 },
+                    Option::None,
+                ),
+                Actual | FitPage => pic.reset(action == Actual),
+                _ => (),
+            }
+            return;
+        }
         match action {
+            Illustration(index) if self.panel == Panel::None => {
+                if let Some(b) = self.book.as_mut()
+                    && b.requested.is_none()
+                    && b.selection.is_none()
+                    && let Some(map) = &b.epub
+                    && b.view.visible().any(|i| {
+                        map.illustrations(i, b.view.rect(i))
+                            .any(|(key, _)| key == index)
+                    })
+                {
+                    b.picture_id += 1;
+                    if b.worker.tx.send(Task::Picture(b.picture_id, index)).is_ok() {
+                        b.picture = Some(crate::picture::Picture::new(b.picture_id));
+                        self.hover = None;
+                    }
+                }
+            }
             PageLayout if self.book.is_some() && !self.controls_hidden => {
                 if self.panel == Panel::Layout {
                     self.panel(Panel::None);
@@ -1053,6 +1115,11 @@ impl App {
         (lines * 42. * self.scale).round() as i32
     }
     pub fn wheel(&mut self, x: i32, y: i32, lines: f64, horizontal: bool, zoom: bool) {
+        let area = crate::picture::area(self);
+        if let Some(pic) = self.picture_mut() {
+            pic.zoom(area, 1.2f64.powf(-lines / 3.), Some((x, y)));
+            return;
+        }
         let delta = self.wheel_pixels(lines);
         if self.book.is_none() {
             self.home_y = (self.home_y + delta).clamp(0, self.scroll_max());

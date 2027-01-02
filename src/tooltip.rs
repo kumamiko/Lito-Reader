@@ -58,6 +58,10 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         }
         Prev => ("上一页", "←"),
         Next => ("下一页", "→"),
+        Plus if a.picture().is_some() => ("放大插图", "+"),
+        Minus if a.picture().is_some() => ("缩小插图", "−"),
+        FitPage if a.picture().is_some() => ("适合窗口", "0"),
+        Actual if a.picture().is_some() => ("原始大小", "1"),
         Plus if a.is_epub() => ("增大字号", "Ctrl + 加号"),
         Minus if a.is_epub() => ("减小字号", "Ctrl + 减号"),
         Plus => ("放大", "Ctrl + 加号"),
@@ -89,7 +93,10 @@ pub struct Target {
 
 impl Target {
     pub fn at(app: &App, layout: &Layout, x: i32, y: i32) -> Option<Self> {
-        if app.controls_hidden || app.opening.is_some() || app.panel == Panel::Layout {
+        if app.controls_hidden && app.picture().is_none()
+            || app.opening.is_some()
+            || app.panel == Panel::Layout
+        {
             return None;
         }
         let &(action_rect, action) = layout.zones.iter().rev().find(|(r, _)| r.contains(x, y))?;
@@ -102,7 +109,7 @@ impl Target {
 
     pub fn current(self, app: &App, layout: &Layout) -> Option<Hint> {
         if app.hover != self.action
-            || app.controls_hidden
+            || app.controls_hidden && app.picture().is_none()
             || app.opening.is_some()
             || !layout.zones.contains(&(self.rect, self.action))
         {

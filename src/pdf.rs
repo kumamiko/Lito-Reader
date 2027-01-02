@@ -55,10 +55,12 @@ pub enum Event {
     Failed(String),
     Password,
     Image(Tile, Option<Pixmap>),
+    Picture(u64, Option<tiny_skia::Pixmap>),
     Text(usize, PageText),
     Found(u64, Option<Hit>),
 }
 pub enum Task {
+    Picture(u64, usize),
     Reflow(crate::epub::Spec),
     Draw { tiles: Vec<Tile>, defer: bool },
     Text(Vec<usize>),
@@ -485,7 +487,7 @@ fn work(
             };
             for task in task.into_iter().chain(requests.try_iter()) {
                 match task {
-                    Task::Reflow(_) => (),
+                    Task::Reflow(_) | Task::Picture(..) => (),
                     Task::Draw { tiles, defer } => {
                         deferred = defer && !tiles.is_empty();
                         targets = tiles.into();

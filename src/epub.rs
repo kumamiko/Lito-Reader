@@ -112,9 +112,34 @@ pub struct Map {
     pub has_cover: bool,
     pub spec: Spec,
     starts: Vec<usize>,
+    images: Vec<(usize, usize, Box2)>,
     anchor: Option<(usize, usize)>,
 }
 impl Map {
+    pub fn illustrations(
+        &self,
+        page: usize,
+        rect: Box2,
+    ) -> impl Iterator<Item = (usize, Box2)> + '_ {
+        let first = self.images.partition_point(|&(i, _, _)| i < page);
+        self.images[first..]
+            .iter()
+            .take_while(move |&&(i, _, _)| i == page)
+            .map(move |&(_, index, b)| {
+                let tile = Tile {
+                    page,
+                    pw: self.spec.w,
+                    ph: self.spec.h,
+                    rot: 0,
+                    x: b.x,
+                    y: b.y,
+                    w: b.w,
+                    h: b.h,
+                };
+                (index, tile.projected(rect))
+            })
+    }
+
     pub fn effective(&self, requested: ReadingLayout) -> ReadingLayout {
         ReadingLayout {
             paired: self.spec.paired,
@@ -151,13 +176,22 @@ impl Map {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Orientation {
+    Row,
+    Column,
+    Sideways,
+    Pair,
+}
+#[derive(Clone, Copy)]
 pub struct Line<'a> {
     pub text: &'a str,
     pub x: i32,
     pub y: i32,
     pub face: u16,
     pub color: Option<u32>,
-    pub vertical: bool,
+    pub orientation: Orientation,
+    pub note: bool,
 }
 #[derive(Default)]
 struct Page<'a> {
@@ -230,6 +264,7 @@ impl<'a> Layout<'a> {
             has_cover: book.has_cover,
             spec: spec.clone(),
             starts: vec![],
+            images: vec![],
             anchor: None,
         };
         if spec.original
@@ -240,6 +275,31 @@ impl<'a> Layout<'a> {
         // A book with every element hidden still has a readable fallback.
         if layout.pages.is_empty() {
             layout.simple(book, &spec, &mut map)?;
+        }
+        // Keep only the painted image area interactive, including in paired
+        // layouts, simple mode and full-page covers with white margins.
+        for (i, page) in layout.pages.iter().enumerate() {
+            for &(index, b) in &page.images {
+                let (w, h) = *layout
+                    .image_sizes
+                    .entry(index)
+                    .or_insert_with(|| book.image_size(index).unwrap_or((b.w, b.h)));
+                let scale = (b.w as f64 / w as f64).min(b.h as f64 / h as f64);
+                let (width, height) = (
+                    (w as f64 * scale).round() as i32,
+                    (h as f64 * scale).round() as i32,
+                );
+                map.images.push((
+                    i,
+                    index,
+                    bx(
+                        b.x + (b.w - width) / 2,
+                        b.y + (b.h - height) / 2,
+                        width,
+                        height,
+                    ),
+                ));
+            }
         }
         let toc = book
             .toc
@@ -317,7 +377,8 @@ impl<'a> Layout<'a> {
                     y,
                     face: block.heading as u16,
                     color: None,
-                    vertical: false,
+                    orientation: Orientation::Row,
+                    note: false,
                 });
                 y += line_height;
                 s = s[len..].trim_start_matches(' ');
@@ -330,19 +391,28 @@ impl<'a> Layout<'a> {
     fn chars(&self, index: usize) -> Vec<(char, Rect)> {
         let mut out = Vec::new();
         for line in &self.pages[index].lines {
+            if line.note {
+                continue;
+            }
             let (mut x, mut y) = (line.x, line.y);
             let size = self.faces[line.face as usize].size;
-            for c in line.text.chars() {
-                let (w, h) = if line.vertical {
-                    (size, size)
-                } else {
-                    (self.widths[&(c, line.face)], size * 5 / 4)
+            for (i, c) in line.text.chars().enumerate() {
+                let (w, h) = match line.orientation {
+                    Orientation::Row => (self.widths[&(c, line.face)], size * 5 / 4),
+                    Orientation::Column => (size, size),
+                    Orientation::Sideways => (size, self.widths[&(c, line.face)]),
+                    // Keep both source characters in top-to-bottom selection order.
+                    Orientation::Pair => (size, if i == 0 { size / 2 } else { size - size / 2 }),
                 };
                 out.push((
                     c,
                     Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64),
                 ));
-                if line.vertical { y += h } else { x += w }
+                if line.orientation == Orientation::Row {
+                    x += w
+                } else {
+                    y += h
+                }
             }
         }
         out
@@ -421,7 +491,8 @@ impl<'a> Layout<'a> {
                     y: bounds.y + bounds.h / 2,
                     face: 0,
                     color: None,
-                    vertical: false,
+                    orientation: Orientation::Row,
+                    note: false,
                 };
                 self.font.paint(pixels, t, &[msg], self.spec.dark)?;
             }
@@ -535,6 +606,21 @@ pub fn work(
         };
         for task in first.into_iter().chain(rx.try_iter()) {
             match task {
+                Task::Picture(id, index) => {
+                    let img = if cached.as_ref().is_some_and(|(idx, _)| *idx == index) {
+                        cached.take().map(|(_, img)| img)
+                    } else {
+                        cached = None;
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            book.image(index).and_then(|bytes| decode_image(&bytes))
+                        }))
+                        .ok()
+                        .flatten()
+                    };
+                    if !emit(Event::Picture(id, img)) {
+                        return Ok(());
+                    }
+                }
                 Task::Reflow(spec) => {
                     pending = Some(spec);
                     draws.clear();
@@ -567,7 +653,7 @@ pub fn work(
                 Direction::new(Affine::IDENTITY, false)
             };
             for (ch, r) in layout.chars(i) {
-                out.push(ch, r, dir);
+                out.push_epub(ch, r, dir);
             }
             Event::Text(i, out)
         } else if let Some(mut q) = search.take() {
@@ -588,4 +674,174 @@ pub fn work(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod typography_tests {
+    use super::*;
+    use crate::tests::{Temp, typography_fixture};
+
+    fn book(t: &Temp, h: &str, v: &str) -> Publication {
+        let path = t.0.join("typography.epub");
+        std::fs::write(&path, typography_fixture(h, v)).unwrap();
+        Publication::open(&path, true).unwrap()
+    }
+    fn spec(height: i32) -> Spec {
+        Spec::new(
+            bx(0, 0, 560, height),
+            1.,
+            &ReaderFont::default(),
+            false,
+            ReadingLayout::default(),
+        )
+    }
+    #[test]
+    fn ruby_sits_above_rows_and_right_of_columns() {
+        let t = Temp::new();
+        let publication = book(
+            &t,
+            "<p>青い<ruby>海<rt>うみ</rt></ruby>。</p>",
+            "<p>第12章<ruby>海<rt>うみ</rt></ruby>「ABC」2027年</p>",
+        );
+        let (layout, _) = Layout::paginate(&publication, spec(720), None)
+            .ok()
+            .unwrap();
+        for (i, page) in layout.pages.iter().enumerate() {
+            let base = page.lines.iter().find(|l| l.text == "海").unwrap();
+            let rt = page.lines.iter().find(|l| l.note).unwrap();
+            assert_eq!(rt.text, "うみ");
+            let small = layout.faces[rt.face as usize].size;
+            let big = layout.faces[base.face as usize].size;
+            assert_eq!(small * 2, big);
+            if i == 0 {
+                assert!(rt.y + small <= base.y);
+            } else {
+                assert!(rt.x >= base.x + big);
+                for (word, expected) in [
+                    ("12", Orientation::Pair),
+                    ("ABC", Orientation::Sideways),
+                    ("2027", Orientation::Sideways),
+                ] {
+                    assert!(
+                        page.lines
+                            .iter()
+                            .any(|l| l.text == word && l.orientation == expected)
+                    );
+                }
+            }
+            assert_eq!(
+                layout.chars(i).iter().map(|(c, _)| *c).collect::<String>(),
+                publication.blocks[i].data
+            );
+        }
+    }
+    #[test]
+    fn embedded_outlines_match_layout_metrics_and_bad_fonts_fall_back() {
+        let t = Temp::new();
+        let publication = book(
+            &t,
+            "<p class='logo'>LITO海</p><p class='logo' style='font-weight:bold'>TEST</p>",
+            "<p>海</p>",
+        );
+        let (layout, _) = Layout::paginate(&publication, spec(480), None)
+            .ok()
+            .unwrap();
+        let line = &layout.pages[0].lines[0];
+        let face = &layout.faces[line.face as usize];
+        assert_eq!(face.embedded.as_deref(), Some("OEBPS/Fonts/test face.ttf"));
+        assert_eq!(layout.widths[&('I', line.face)], face.size);
+        assert!(layout.widths[&('海', line.face)] > 0);
+        assert_eq!(
+            layout.faces[layout.pages[0].lines[1].face as usize]
+                .embedded
+                .as_deref(),
+            Some("OEBPS/Fonts/bad.otf")
+        );
+        let tile = Tile {
+            page: 0,
+            pw: layout.spec.w,
+            ph: layout.spec.h,
+            x: 0,
+            y: 0,
+            w: layout.spec.w,
+            h: layout.spec.h,
+            rot: 0,
+        };
+        let pix = layout.paint(&publication, tile, &mut None).unwrap();
+        let pixel = |x: i32, y: i32| {
+            let i = ((line.y + y) * tile.w + line.x + x) as usize * 4;
+            &pix.data_as_u8_slice()[i..i + 4]
+        };
+        assert_eq!(pixel(5, 8), [83, 120, 6, 255]);
+        assert_ne!(pixel(13, 8), [83, 120, 6, 255]);
+        assert_eq!(pixel(30, 8), [83, 120, 6, 255]);
+    }
+    #[test]
+    fn narrow_reflow_preserves_base_even_when_ruby_does_not_fit() {
+        let t = Temp::new();
+        let story = format!(
+            "<p>山<ruby>東京<rt>{}</rt></ruby>駅<ruby>空<rt>そら</rt></ruby>港</p>",
+            "と".repeat(80)
+        );
+        let publication = book(&t, &story, "<p>海</p>");
+        let mut spec = spec(185);
+        spec.w = 100;
+        let (layout, _) = Layout::paginate(&publication, spec, None).ok().unwrap();
+        assert_eq!(
+            layout
+                .pages
+                .iter()
+                .flat_map(|p| p.lines.iter())
+                .filter(|l| l.note)
+                .map(|l| l.text)
+                .collect::<Vec<_>>(),
+            ["そら"]
+        );
+        let text: String = (0..layout.pages.len())
+            .flat_map(|i| layout.chars(i))
+            .map(|(ch, _)| ch)
+            .collect();
+        assert_eq!(text, "山東京駅空港海");
+    }
+
+    #[test]
+    fn page_break_moves_three_line_paragraph_together() {
+        let t = Temp::new();
+        let publication = book(
+            &t,
+            "<p>A</p><p>B</p><p>C</p><p class='logo'>LITOLITOLITO</p>",
+            "<p>End</p>",
+        );
+        let mut spec = spec(228);
+        spec.w = 114; // Four of the 20 px glyphs fit between the margins.
+        let (layout, _) = Layout::paginate(&publication, spec, None).ok().unwrap();
+        assert_eq!(layout.pages[0].lines.len(), 3);
+        assert_eq!(
+            layout.pages[1]
+                .lines
+                .iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>(),
+            ["LITO"; 3]
+        );
+    }
+
+    #[test]
+    fn heading_stays_with_body_and_margins_collapse() {
+        let t = Temp::new();
+        let publication = book(
+            &t,
+            "<p>A</p><p>B</p><p>C</p><p>D</p><h2>Title</h2><p>Body</p><p style='margin-bottom:1em'>E</p><p style='margin-top:1em'>F</p>",
+            "<p>Fin</p>",
+        );
+        let (layout, _) = Layout::paginate(&publication, spec(228), None)
+            .ok()
+            .unwrap();
+        let lines = &layout.pages[1].lines;
+        assert_eq!(
+            lines.iter().map(|l| l.text).collect::<Vec<_>>(),
+            ["Title", "Body", "E", "F"]
+        );
+        assert_eq!(lines[3].y - lines[2].y, 50);
+    }
 }

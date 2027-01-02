@@ -6,7 +6,16 @@ use crate::{
     publication::Block,
 };
 
+#[derive(Clone, Copy)]
+struct Reading {
+    index: usize,
+    base: i32,
+    annotation: i32,
+    depth: i32,
+}
 struct Cell {
+    orientation: Orientation,
+    reading: Option<Reading>,
     start: usize,
     end: usize,
     ch: char,
@@ -122,6 +131,7 @@ impl<'a> Layout<'a> {
         for heading in [false, true] {
             faces.push(Face {
                 family: spec.font.family.clone(),
+                embedded: None,
                 size: spec.size(heading),
                 weight: spec.font.weight_for(heading),
                 italic: spec.font.italic,
@@ -132,8 +142,26 @@ impl<'a> Layout<'a> {
         if spec.original
             && let Some(styles) = &book.styles
         {
-            for st in &styles.items {
+            let mut used = vec![false; styles.items.len()];
+            for b in &book.blocks {
+                if b.image || styles.items[b.style as usize].hidden {
+                    continue;
+                }
+                used[b.style as usize] = true;
+                for span in &b.spans {
+                    used[span.style as usize] = true;
+                }
+                for note in &b.ruby {
+                    used[note.style as usize] = true;
+                }
+            }
+            for (i, st) in styles.items.iter().enumerate() {
+                if !used[i] || st.hidden {
+                    face_ids.push(0);
+                    continue;
+                }
                 let entry = Face {
+                    embedded: st.embedded.clone(),
                     family: st
                         .family
                         .as_deref()
@@ -157,7 +185,7 @@ impl<'a> Layout<'a> {
             }
         }
         Self {
-            font: Font::new(&faces),
+            font: Font::new(&faces, book),
             faces,
             face_ids,
             spec,
@@ -167,7 +195,15 @@ impl<'a> Layout<'a> {
         }
     }
 
-    // Return the next UTF-8 offset, including skipped whitespace and invisible runs.
+    fn measure(&mut self, text: &str, face: u16, vertical: bool) -> i32 {
+        if vertical {
+            text.chars().count() as i32 * self.faces[face as usize].size
+        } else {
+            text.chars().map(|c| self.width(c, face)).sum()
+        }
+    }
+    // Consume a ruby base and its annotation together. A malformed or
+    // oversize annotation must not prevent the base text from wrapping.
     fn wrap(
         &mut self,
         block: &Block,
@@ -179,36 +215,96 @@ impl<'a> Layout<'a> {
     ) -> usize {
         cells.clear();
         let mut k = block.spans.partition_point(|s| s.start <= start);
+        let mut ruby = block.ruby.partition_point(|r| r.start < start);
         let mut last = 0;
         let mut advance = 0;
-        let mut next = block.data.len();
-        for (i, ch) in block.data[start..].char_indices() {
-            let i = i + start;
+        let mut i = start;
+        while i < block.data.len() {
+            let tail = &block.data[i..];
+            let ch = tail.chars().next().unwrap();
+            let mut end = i + ch.len_utf8();
             while k < block.spans.len() && block.spans[k].start <= i {
                 k += 1;
+            }
+            while ruby < block.ruby.len() && block.ruby[ruby].start < i {
+                ruby += 1;
             }
             let style = if k == 0 {
                 block.style
             } else {
                 block.spans[k - 1].style
             };
-            if styles[style as usize].hidden || (cells.is_empty() && ch == ' ') {
+            if styles[style as usize].hidden || cells.is_empty() && ch == ' ' {
+                i = end;
                 continue;
             }
             let face = self.face_ids[style as usize];
-            let width = if vertical {
-                self.faces[face as usize].size
+            let size = self.faces[face as usize].size;
+            let mut orientation = if vertical {
+                Orientation::Column
             } else {
+                Orientation::Row
+            };
+            let mut reading = None;
+            if let Some(rt) = block.ruby.get(ruby)
+                && rt.start == i
+                && !block.spans[k..]
+                    .iter()
+                    .take_while(|s| s.start < rt.end)
+                    .any(|s| styles[s.style as usize].hidden)
+            {
+                let base = self.measure(&block.data[i..rt.end], face, vertical);
+                let small = self.face_ids[rt.style as usize];
+                let annotation = self.measure(&rt.text, small, vertical);
+                let px = self.faces[small as usize].size;
+                if base.max(annotation) <= limit && px <= size {
+                    reading = Some(Reading {
+                        index: ruby,
+                        base,
+                        annotation,
+                        depth: if vertical { px + 2 } else { px * 5 / 4 + 1 },
+                    });
+                    end = rt.end;
+                }
+            }
+            let width = if let Some(r) = reading {
+                r.base.max(r.annotation)
+            } else if !vertical {
                 self.width(ch, face)
+            } else if ch.is_ascii_alphanumeric() {
+                let prev = block.data[..i].as_bytes().last().copied();
+                let next = tail.as_bytes().get(1).copied();
+                let digit = ch.is_ascii_digit();
+                let isolated = digit && !prev.is_some_and(|b| b.is_ascii_alphanumeric());
+                if isolated
+                    && next.is_some_and(|b| b.is_ascii_digit())
+                    && !tail
+                        .as_bytes()
+                        .get(2)
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && block.spans.get(k).is_none_or(|s| s.start >= i + 2)
+                    && block.ruby.get(ruby).is_none_or(|r| r.start >= i + 2)
+                {
+                    // Tate-chu-yoko: keep a short number on one horizontal square.
+                    orientation = Orientation::Pair;
+                    end = i + 2;
+                    size
+                } else if isolated && !next.is_some_and(|b| b.is_ascii_alphanumeric()) {
+                    size
+                } else {
+                    orientation = Orientation::Sideways;
+                    self.width(ch, face)
+                }
+            } else {
+                size
             };
             if let Some(prev) = cells.last() {
                 if breakable(prev.ch, ch) {
                     last = cells.len();
                 }
                 if advance + width > limit {
-                    next = i;
                     if ch != ' ' && last > 0 && last < cells.len() {
-                        next = cells[last].start;
+                        i = cells[last].start;
                         cells.truncate(last);
                     }
                     break;
@@ -216,20 +312,52 @@ impl<'a> Layout<'a> {
             }
             cells.push(Cell {
                 start: i,
-                end: i + ch.len_utf8(),
+                end,
                 ch,
                 style,
                 width,
                 gap: 0,
+                orientation,
+                reading,
             });
+            i = end;
             advance += width;
         }
         while cells.last().is_some_and(|c| c.ch == ' ') {
             cells.pop();
         }
-        next
+        i
     }
 
+    // Reserve the next visible line for short headings and break-after:avoid.
+    fn next_depth(
+        &self,
+        book: &Publication,
+        styles: &[Style],
+        index: usize,
+        axes: Axes,
+        margin: i32,
+    ) -> i32 {
+        let em = self.spec.size(false);
+        for block in book.blocks.iter().skip(index + 1).take(16) {
+            let st = &styles[block.style as usize];
+            if block.chapter || st.before || st.writing != axes.writing {
+                return 0;
+            }
+            if st.hidden {
+                continue;
+            }
+            let px = self.faces[self.face_ids[block.style as usize] as usize].size;
+            return margin.max(axes.edges(st.margin, em)[0])
+                + axes.edges(st.padding, em)[0]
+                + if block.image {
+                    em * 3
+                } else {
+                    (px as f32 * st.line).ceil() as i32
+                };
+        }
+        0
+    }
     pub(super) fn publisher(
         &mut self,
         book: &'a Publication,
@@ -248,6 +376,8 @@ impl<'a> Layout<'a> {
             writing: Writing::Horizontal,
         };
         let mut cells = Vec::new();
+        let mut peek = Vec::new();
+        let mut previous_margin = 0;
         let mut runs = 0;
         for (index, block) in book.blocks.iter().enumerate() {
             let st = &styles[block.style as usize];
@@ -267,11 +397,14 @@ impl<'a> Layout<'a> {
             cursor.fresh |= st.before || cursor.writing != st.writing || full;
             cursor.writing = st.writing;
             if cursor.fresh {
+                previous_margin = 0;
                 cursor.used = 0;
             }
             let [mt, mr, mb, ml] = axes.edges(st.margin, em);
             let [pt, pr, pb, pl] = axes.edges(st.padding, em);
-            cursor.used += mt;
+            // Collapse adjacent positive block margins instead of summing them.
+            let spacing = mt.max(previous_margin);
+            cursor.used += spacing;
             let left = ml + pl;
             let available = axes.inline() - left - mr - pr;
             if block.image {
@@ -308,7 +441,8 @@ impl<'a> Layout<'a> {
                     cursor.place(&mut self.pages, map, st, block.start, axes, depth)?;
                 }
                 self.pages.last_mut().unwrap().images.push((index, rect));
-                cursor.used += depth + mb;
+                cursor.used += depth;
+                previous_margin = mb;
                 cursor.fresh = full || st.after;
                 continue;
             }
@@ -329,19 +463,55 @@ impl<'a> Layout<'a> {
                     continue;
                 }
                 let mut max_size = 0;
+                let mut reading_depth = 0;
                 let mut line = 0;
                 let mut width = 0;
                 for cell in &cells {
                     let sz = self.faces[self.face_ids[cell.style as usize] as usize].size;
                     max_size = max_size.max(sz);
+                    if let Some(r) = cell.reading {
+                        reading_depth = reading_depth.max(r.depth);
+                    }
                     line = line.max((sz as f32 * styles[cell.style as usize].line).round() as i32);
                     width += cell.width;
                 }
                 let ink = if vertical { max_size } else { max_size * 5 / 4 };
-                line = line.max(ink);
+                line = line.max(ink + reading_depth);
                 let above = if first { pt } else { 0 };
                 let below = if next == block.data.len() { pb } else { 0 };
                 let height = above + line + below;
+                if !cursor.fresh && cursor.used + height <= axes.depth() {
+                    let remaining = axes.depth() - cursor.used - height;
+                    let mut keep = 0;
+                    if next == block.data.len() && st.keep_next && !st.after {
+                        keep = self.next_depth(book, styles, index, axes, mb);
+                    } else if next < block.data.len() {
+                        // Avoid leaving only the first line of a paragraph or
+                        // sending its last line to a page by itself.
+                        if remaining < line {
+                            if first
+                                || self.wrap(block, styles, next, available, vertical, &mut peek)
+                                    == block.data.len()
+                            {
+                                keep = line;
+                            }
+                        } else if first && remaining < 2 * line {
+                            // A three-line paragraph split 2+1 is best moved as a whole.
+                            let third =
+                                self.wrap(block, styles, next, available, vertical, &mut peek);
+                            if third < block.data.len()
+                                && self.wrap(block, styles, third, available, vertical, &mut peek)
+                                    == block.data.len()
+                            {
+                                keep = 2 * line;
+                            }
+                        }
+                    }
+                    if remaining < keep && height + keep <= axes.depth() {
+                        cursor.fresh = true;
+                        cursor.used = 0;
+                    }
+                }
                 let page =
                     cursor.place(&mut self.pages, map, st, block.start + start, axes, height)?;
                 if let Some(rgb) = st.background {
@@ -378,6 +548,10 @@ impl<'a> Layout<'a> {
                     let mut end = from + 1;
                     let mut advance = first_cell.width;
                     while end < cells.len()
+                        && first_cell.reading.is_none()
+                        && cells[end].reading.is_none()
+                        && cells[end].orientation == first_cell.orientation
+                        && first_cell.orientation != Orientation::Pair
                         && cells[end - 1].gap == 0
                         && cells[end].style == first_cell.style
                         && cells[end].start == cells[end - 1].end
@@ -390,13 +564,39 @@ impl<'a> Layout<'a> {
                     } else {
                         max_size - size
                     };
-                    let offset = cursor.used + above + (line - ink) / 2 + baseline;
+                    let start_depth = cursor.used + above + (line - ink - reading_depth) / 2;
+                    let note_after = axes.writing == Writing::LeftToRight;
+                    let offset =
+                        start_depth + if note_after { 0 } else { reading_depth } + baseline;
+                    let base = first_cell.reading.map_or(advance, |r| r.base);
                     let r = axes.rect(
-                        pos,
+                        pos + (advance - base) / 2,
                         offset,
-                        advance,
+                        base,
                         if vertical { size } else { size * 5 / 4 },
                     );
+                    if let Some(reading) = first_cell.reading {
+                        let rt = &block.ruby[reading.index];
+                        let nr = axes.rect(
+                            pos + (advance - reading.annotation) / 2,
+                            if note_after {
+                                start_depth + ink + 1
+                            } else {
+                                start_depth + reading_depth - reading.depth
+                            },
+                            reading.annotation,
+                            reading.depth - 1,
+                        );
+                        page.lines.push(Line {
+                            text: &rt.text,
+                            face: self.face_ids[rt.style as usize],
+                            x: nr.x,
+                            y: nr.y,
+                            orientation: first_cell.orientation,
+                            color: styles[rt.style as usize].color,
+                            note: true,
+                        });
+                    }
                     let span = &styles[style];
                     if span.background != st.background
                         && let Some(rgb) = span.background
@@ -409,7 +609,8 @@ impl<'a> Layout<'a> {
                         y: r.y,
                         face,
                         color: span.color,
-                        vertical,
+                        orientation: first_cell.orientation,
+                        note: false,
                     });
                     pos += advance + cells[end - 1].gap;
                     from = end;
@@ -420,10 +621,10 @@ impl<'a> Layout<'a> {
                 any = true;
             }
             if any {
-                cursor.used += mb;
+                previous_margin = mb;
                 cursor.fresh = st.after;
             } else {
-                cursor.used -= mt;
+                cursor.used -= spacing;
             }
         }
         Ok(())
