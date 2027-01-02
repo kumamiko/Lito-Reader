@@ -3432,3 +3432,383 @@ fn full_hd_tiles_fit_two_strips_and_4k_has_room_for_an_initial_scroll() {
         }
     }
 }
+
+mod settings {
+    use super::*;
+    use crate::app::Action::{Setting, Settings};
+    use crate::settings::{Control as C, Fit, Level, Preferences, TABS, Tab};
+    use crate::ui::render;
+    fn click(a: &mut App, c: C) {
+        a.act(Setting(c));
+    }
+
+    #[test]
+    fn drawer_is_modal_and_every_option_fits_at_fractional_dpi() {
+        let t = Temp::new();
+        let mut a = App::new(t.0.join("history.json"), false);
+        for (w, h, dpi) in [
+            (524, 350, 1.),
+            (524, 350, 1.25),
+            (620, 416, 1.5),
+            (720, 460, 1.75),
+            (900, 640, 2.),
+            (960, 750, 1.),
+        ] {
+            a.resize((w as f64 * dpi) as i32, (h as f64 * dpi) as i32, dpi);
+            let mut buf = vec![0; (a.w * a.h * 4) as usize];
+            assert!(render(&a, &mut buf).rect(Settings).w > 0);
+            a.act(Settings);
+            for (tab, _) in TABS {
+                click(&mut a, C::Section(tab));
+                let l = render(&a, &mut buf);
+                assert_eq!(l.at(1, 1), Action::Cancel);
+                assert!(l.rect(Setting(C::Apply)).w > 0);
+                assert_eq!(l.rect(Action::Open).w, 0);
+                for (r, action) in &l.zones {
+                    assert!(matches!(action, Action::Cancel | Setting(_)));
+                    assert!(
+                        r.w > 0
+                            && r.h > 0
+                            && r.x >= 0
+                            && r.y >= 0
+                            && r.right() <= a.w
+                            && r.bottom() <= a.h,
+                        "{tab:?} {action:?} {r:?}"
+                    );
+                    assert_eq!(l.at(r.x + r.w / 2, r.y + r.h / 2), *action);
+                    if matches!(action, Setting(_)) {
+                        for (other, a2) in &l.zones {
+                            if a2 != action {
+                                let part = r.intersect(*other);
+                                assert!(part.w == 0 || part.h == 0, "{action:?} and {a2:?}");
+                            }
+                        }
+                    }
+                }
+                for label in &l.labels {
+                    assert!(
+                        label.rect.bottom() <= a.h && label.rect.right() <= a.w,
+                        "{}",
+                        label.text
+                    );
+                }
+                let s = a.settings.as_mut().unwrap();
+                s.move_focus(&l, true);
+                assert_eq!(s.focus, Some(C::Apply));
+                s.move_focus(&l, false);
+                assert_eq!(s.focus, Some(C::Section(Tab::Appearance)));
+                s.switch_tab(false);
+                s.switch_tab(true);
+                assert_eq!(s.tab, tab);
+            }
+            a.act(Action::Cancel);
+            assert!(a.settings.is_none());
+        }
+    }
+    #[test]
+    fn preview_cancel_close_and_apply_have_distinct_lifetimes() {
+        let t = Temp::new();
+        let cfg = t.0.join("config.json");
+        let hist = t.0.join("history.json");
+        let mut a = bookmark_window(&t, "reader.pdf", sample(8));
+        a.act(Action::Jump(2));
+        let before = a.book.as_ref().unwrap().record();
+        let mut current = Config::default();
+        let mut saved = current.clone();
+        let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+        let page = render(&a, &mut pixels);
+        assert!(page.rect(Settings).w > 0);
+        a.act(Settings);
+        for c in [
+            C::Theme(Some(true)),
+            C::Paper(Some(0xe1e0cb)),
+            C::Size(5),
+            C::Speed(Level::High),
+            C::Minutes(0),
+        ] {
+            click(&mut a, c);
+        }
+        assert!(a.dark && a.epub_font.points == 20);
+        assert_eq!(a.wheel_pixels(3.), 198);
+        a.act(Action::Next);
+        a.wheel(400, 260, 3., false, true);
+        a.save();
+        assert!(!hist.exists() && !cfg.exists());
+        assert!(a.book.as_ref().unwrap().record().same_reading(&before));
+        a.act(Action::Cancel);
+        assert!(!a.dark);
+        assert_eq!(a.prefs, Preferences::default());
+        assert_eq!(a.epub_font.points, 15);
+        a.act(Settings);
+        click(&mut a, C::Paper(Some(0x103450)));
+        click(&mut a, C::Minutes(15));
+        click(&mut a, C::SmoothScroll);
+        click(&mut a, C::SmoothZoom);
+        click(&mut a, C::Apply);
+        assert_eq!(a.prefs.checkpoint_ms(), 900_000);
+        assert!(!cfg.exists() && !hist.exists());
+        let prefs = a.prefs;
+        a.act(Settings);
+        click(&mut a, C::Reset);
+        assert_eq!(a.prefs, Preferences::default());
+        assert_eq!(a.save_on_exit(&mut current, &mut saved, &cfg), None);
+        let disk = Config::read(&cfg);
+        assert_eq!(disk.preferences, prefs);
+        assert!(!disk.preferences.smooth_scroll && !disk.preferences.smooth_zoom);
+        assert!(History::read(&hist).unwrap().recent[0].same_reading(&before));
+    }
+    #[test]
+    fn system_theme_and_independent_window_changes_merge_per_option() {
+        let t = Temp::new();
+        let path = t.0.join("config.json");
+        let base = Config::default();
+        let mut first = base.clone();
+        first.preferences.paper = Some(0xfff9ed);
+        first.preferences.follow_system = true;
+        first.preferences.spacing.line = Level::Low;
+        first.save_on_exit(&path, &base).unwrap();
+        let mut second = base.clone();
+        second.preferences.spacing.margin = Level::High;
+        second.preferences.speed = Level::High;
+        second.save_on_exit(&path, &base).unwrap();
+        let disk = Config::read(&path);
+        let mut a = App::new(t.0.join("history.json"), false);
+        a.load_settings(&disk, true);
+        assert!(a.dark);
+        assert_eq!(a.prefs.paper, first.preferences.paper);
+        assert_eq!(a.prefs.spacing.line, Level::Low);
+        assert_eq!(a.prefs.spacing.margin, Level::High);
+        assert_eq!(a.prefs.speed, Level::High);
+        a.act(Settings);
+        click(&mut a, C::Theme(Some(true)));
+        a.system_theme(false);
+        assert!(a.dark);
+        a.act(Action::Cancel);
+        assert!(!a.dark && a.prefs.follow_system);
+        a.act(Action::Theme);
+        assert!(a.dark && !a.prefs.follow_system);
+        a.system_theme(false);
+        assert!(a.dark);
+    }
+    #[test]
+    fn first_open_defaults_leave_pdf_resume_and_epub_alone() {
+        let t = Temp::new();
+        let mut a = bookmark_window(&t, "first.pdf", sample(7));
+        a.act(Action::Jump(3));
+        let first = a.book.as_ref().unwrap().record();
+        a.act(Settings);
+        click(&mut a, C::Paired(true));
+        click(&mut a, C::Zoom(Fit::Page));
+        click(&mut a, C::Wide);
+        click(&mut a, C::Apply);
+        assert!(a.book.as_ref().unwrap().record().same_reading(&first));
+        let path = t.0.join("other.pdf");
+        fs::write(&path, sample(6)).unwrap();
+        a.open(path, String::new(), || {});
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(b.layout.paired && !b.layout.wide_alone);
+        assert_eq!(b.view.zoom, Zoom::Page);
+        let epub = t.0.join("original.epub");
+        fs::write(&epub, epub_fixture(true)).unwrap();
+        a.open(epub, String::new(), || {});
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(!b.layout.paired && b.epub.as_ref().unwrap().spec.original);
+        a.open(first.path.clone(), String::new(), || {});
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert_eq!(b.view.current(), 3);
+        assert_eq!(b.layout, first.layout);
+        assert_eq!(b.view.zoom, first.position.zoom);
+    }
+
+    #[test]
+    fn epub_paper_preserves_anchor_and_spacing_is_simple_only() {
+        let t = Temp::new();
+        let mut a = bookmark_window(&t, "paper.epub", epub_fixture(true));
+        a.act(Action::Jump(2));
+        wait(&mut a);
+        let before = a.book.as_ref().unwrap().record();
+        a.act(Settings);
+        click(&mut a, C::Line(Level::High));
+        assert!(a.book.as_ref().unwrap().requested.is_none());
+        for color in [0xfff9ed, 0, 0x191615, 0x000000] {
+            click(&mut a, C::Paper(Some(color)));
+            assert!(a.book.as_ref().unwrap().requested.is_none());
+        }
+        wait(&mut a);
+        let b = a.book.as_ref().unwrap();
+        assert!(b.record().same_reading(&before));
+        let page = b.cache.iter().find_map(|(_, pic)| pic.as_ref()).unwrap();
+        assert_eq!(&page.pixels()[0..4], &[0, 0, 0, 255]);
+        assert!(
+            page.pixels()
+                .chunks_exact(4)
+                .any(|v| v[0] > 180 && v[1] > 180 && v[2] > 180)
+        );
+        a.act(Action::Cancel);
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().record().same_reading(&before));
+        a.act(Action::Original(false));
+        wait(&mut a);
+        let start = a.book.as_ref().unwrap().record();
+        a.act(Settings);
+        for c in [
+            C::Line(Level::High),
+            C::Paragraph(Level::High),
+            C::Margin(Level::High),
+            C::Size(5),
+        ] {
+            click(&mut a, c);
+        }
+        wait(&mut a);
+        let changed = a.book.as_ref().unwrap().record();
+        assert_eq!(start.epub_offset, changed.epub_offset);
+        assert!(changed.pages > start.pages);
+        a.act(Action::Cancel);
+        wait(&mut a);
+        assert!(a.book.as_ref().unwrap().record().same_reading(&start));
+    }
+
+    #[test]
+    fn pdf_preview_recolors_visible_paper_without_changing_the_cache() {
+        let t = Temp::new();
+        let mut a = bookmark_window(&t, "original.pdf", sample(1));
+        let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+        render(&a, &mut pixels);
+        let original = pixels.clone();
+        let rect = a.book.as_ref().unwrap().view.rect(0);
+        let corner = ((rect.y + 4) * a.w + rect.x + 4) as usize * 4;
+        assert_eq!(&pixels[corner..corner + 4], &[255; 4]);
+        a.act(Settings);
+        click(&mut a, C::Paper(Some(0xcce8cf)));
+        render(&a, &mut pixels);
+        assert_eq!(&pixels[corner..corner + 4], &[0xcf, 0xe8, 0xcc, 255]);
+        click(&mut a, C::OriginalPdf);
+        render(&a, &mut pixels);
+        assert_eq!(&pixels[corner..corner + 4], &[255; 4]);
+        a.act(Action::Cancel);
+        render(&a, &mut pixels);
+        assert_eq!(pixels, original);
+        let mut row = [
+            254, 254, 254, 255, 10, 16, 22, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+        ];
+        crate::settings::PaperMap::new(0).recolor(&mut row);
+        assert_eq!(
+            &row,
+            &[
+                1, 1, 1, 255, 239, 239, 239, 255, 0, 0, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255
+            ]
+        );
+    }
+    #[test]
+    fn recent_limit_never_forgets_progress_or_hides_search_results() {
+        let t = Temp::new();
+        let mut a = App::new(t.0.join("history.json"), false);
+        for i in 0..120 {
+            a.lib.data.recent.push(Entry {
+                path: format!("book{i}.pdf").into(),
+                ..Default::default()
+            });
+        }
+        let all = a.scroll_max();
+        a.act(Settings);
+        click(&mut a, C::Recent(50));
+        click(&mut a, C::Minutes(0));
+        click(&mut a, C::Apply);
+        assert_eq!(a.recent_indices().len(), 50);
+        assert!(a.scroll_max() < all && a.scroll_max() > 0);
+        assert_eq!(a.prefs.checkpoint_ms(), 0);
+        a.set_query("book119".into());
+        assert_eq!(a.recent_indices(), vec![119]);
+        assert_eq!(a.lib.data.recent.len(), 120);
+        a.act(Settings);
+        click(&mut a, C::Reset);
+        click(&mut a, C::Apply);
+        assert_eq!(a.prefs.checkpoint_ms(), CHECKPOINT_MS);
+        a.set_query("".into());
+        assert_eq!(a.recent_indices().len(), 120);
+    }
+
+    #[test]
+    fn committed_pdf_colors_are_cached_once_and_restored_on_new_tiles() {
+        let t = Temp::new();
+        let mut a = bookmark_window(&t, "cache.pdf", sample(12));
+        let mut pixels = vec![0; (a.w * a.h * 4) as usize];
+        let check = |a: &App, pixels: &mut [u8], expected: [u8; 4]| {
+            let b = a.book.as_ref().unwrap();
+            let top = b
+                .tiles
+                .iter()
+                .find(|tile| tile.page == b.view.current() && tile.x == 0 && tile.y == 0)
+                .unwrap();
+            let bmp = b
+                .cache
+                .iter()
+                .find(|(key, _)| key == top)
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap();
+            assert_eq!(&bmp.pixels()[0..4], &expected);
+            render(a, pixels);
+            let rect = b.view.rect(top.page);
+            let offset = ((rect.y + 5) * a.w + rect.x + 5) as usize * 4;
+            assert_eq!(&pixels[offset..offset + 4], &expected);
+            assert!(b.used <= CACHE);
+        };
+        a.act(Settings);
+        click(&mut a, C::Paper(Some(0x292c30)));
+        click(&mut a, C::Apply);
+        wait(&mut a);
+        let gray = [0x30, 0x2c, 0x29, 255];
+        check(&a, &mut pixels, gray);
+        a.act(Action::Jump(7));
+        wait(&mut a);
+        check(&a, &mut pixels, gray);
+        a.act(Settings);
+        click(&mut a, C::Paper(Some(0xcce8cf)));
+        click(&mut a, C::Cancel);
+        wait(&mut a);
+        check(&a, &mut pixels, gray);
+        a.act(Settings);
+        click(&mut a, C::OriginalPdf);
+        click(&mut a, C::Apply);
+        wait(&mut a);
+        check(&a, &mut pixels, [255; 4]);
+    }
+    #[test]
+    fn closing_while_epub_reflow_is_pending_uses_the_committed_progress() {
+        let t = Temp::new();
+        let mut a = bookmark_window(&t, "close.epub", epub_fixture(true));
+        a.act(Action::Jump(2));
+        wait(&mut a);
+        let before = a.book.as_ref().unwrap().record();
+        a.act(Settings);
+        click(&mut a, C::Size(14));
+        wait(&mut a);
+        assert_ne!(a.book.as_ref().unwrap().record().pages, before.pages);
+        let mut cfg = Config::default();
+        let mut saved = cfg.clone();
+        let path = t.0.join("config.json");
+        assert_eq!(a.save_on_exit(&mut cfg, &mut saved, &path), None);
+        assert_eq!(Config::read(&path).epub_font.points, 15);
+        assert!(History::read(&t.0.join("history.json")).unwrap().recent[0].same_reading(&before));
+    }
+
+    #[test]
+    fn preferences_validate_manually_entered_numbers_and_ignore_absent_fields() {
+        let partial:Config=serde_json::from_str(r#"{"dark":true,"preferences":{"paper":16777216,"minutes":255,"recent":42,"paired":true}}"#).unwrap();
+        let mut a = App::new(PathBuf::new(), false);
+        a.load_settings(&partial, false);
+        assert!(a.dark);
+        assert_eq!(
+            a.prefs,
+            Preferences {
+                paired: true,
+                ..Default::default()
+            }
+        );
+    }
+}

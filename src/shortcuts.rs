@@ -1,7 +1,9 @@
 //! Local toggles handled before ordinary Enter or native text input.
 use crate::app::{Action, Panel};
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{VK_B, VK_DIVIDE, VK_F11, VK_LEFT, VK_OEM_2, VK_RETURN, VK_RIGHT},
+    Input::KeyboardAndMouse::{
+        VK_B, VK_DIVIDE, VK_F11, VK_LEFT, VK_OEM_2, VK_OEM_COMMA, VK_RETURN, VK_RIGHT,
+    },
     WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN},
 };
 
@@ -32,6 +34,11 @@ pub fn toggle(
         }
         (WM_SYSKEYDOWN, VK_RETURN, false, false) if flags & ALT_CONTEXT != 0 => Action::Full,
         (WM_KEYDOWN, VK_F11, false, false) => Action::Full,
+        (WM_KEYDOWN, VK_OEM_COMMA, true, false)
+            if !matches!(panel, Panel::Password | Panel::Rename(_)) =>
+        {
+            Action::Settings
+        }
         (WM_KEYDOWN, VK_OEM_2 | VK_DIVIDE, true, false) => Action::Help,
         _ => return None,
     };
@@ -153,4 +160,16 @@ fn bookmark_key_is_local_to_reading_and_alt_navigation_never_turns_pages() {
         ),
         Some(Action::Back)
     );
+}
+
+#[test]
+fn ctrl_comma_is_local_repeat_safe_and_preserves_modal_edits() {
+    let press = |panel, flags, ctrl| toggle(WM_KEYDOWN, VK_OEM_COMMA, flags, ctrl, false, panel);
+    assert_eq!(press(Panel::None, 0, true), Some(Action::Settings));
+    assert_eq!(press(Panel::None, WAS_DOWN, true), Some(Action::None));
+    assert_eq!(press(Panel::None, 0, false), None);
+    assert_eq!(press(Panel::Clear, 0, true), Some(Action::None));
+    for panel in [Panel::Password, Panel::Rename(2)] {
+        assert_eq!(press(panel, 0, true), None);
+    }
 }

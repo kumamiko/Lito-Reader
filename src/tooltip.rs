@@ -38,6 +38,7 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         Font => ("选择阅读字体、字形和字号", "F"),
         Theme if a.dark => ("切换到浅色主题", "Ctrl + D"),
         Theme => ("切换到深色主题", "Ctrl + D"),
+        Settings => ("设置", "Ctrl + ,"),
         Help => ("快捷键帮助", "Ctrl + /"),
         Full if a.full => ("退出全屏", "F11 或 Alt + Enter"),
         Full => ("进入全屏", "F11 或 Alt + Enter"),
@@ -108,7 +109,7 @@ impl Target {
     pub fn at(app: &App, layout: &Layout, x: i32, y: i32) -> Option<Self> {
         if app.controls_hidden && app.picture().is_none()
             || app.opening.is_some()
-            || app.panel == Panel::Layout
+            || matches!(app.panel, Panel::Layout | Panel::Settings)
         {
             return None;
         }

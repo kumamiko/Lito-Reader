@@ -18,6 +18,8 @@ mod preview;
 mod publication;
 mod raster;
 mod selection;
+mod settings;
+mod settings_ui;
 #[cfg(any(windows, test))]
 mod shortcuts;
 mod tooltip;

@@ -29,6 +29,8 @@ pub enum Action {
     ClearQuery,
     Font,
     Theme,
+    Settings,
+    Setting(crate::settings::Control),
     Help,
     Full,
     ToggleControls,
@@ -89,6 +91,7 @@ pub enum Panel {
     Rename(u64),
     Help,
     Clear,
+    Settings,
     Layout,
 }
 impl Panel {
@@ -111,6 +114,9 @@ pub struct Book {
     pub picture: Option<crate::picture::Picture>,
     picture_id: u64,
     pub requested: Option<Spec>,
+    pub(crate) paper: Option<u32>,
+    // On cancel, repagination of the previous font may still be in flight.
+    pub(crate) restoring: Option<Box<Entry>>,
     pub worker: Worker,
     pub path: PathBuf,
     pub view: View,
@@ -251,7 +257,11 @@ impl Book {
         if want.is_empty() {
             self.trim();
         }
-        let _ = self.worker.tx.send(Task::Draw { tiles: want, defer });
+        let _ = self.worker.tx.send(Task::Draw {
+            tiles: want,
+            defer,
+            paper: self.paper,
+        });
     }
     fn image(&mut self, t: Tile, pic: Option<Raster>) -> bool {
         let visible = self.tiles.contains(&t);
@@ -267,6 +277,48 @@ impl Book {
     }
     pub(crate) fn touch_progress(&mut self) {
         self.progress_us = progress_time(self.progress_us);
+    }
+    pub(crate) fn stable_record(&self) -> Entry {
+        if let Some(saved) = &self.restoring
+            && self.requested.is_some()
+            && saved.progress_us == self.progress_us
+        {
+            return (**saved).clone();
+        }
+        self.record()
+    }
+    // Keep the cache at its normal size. Only the settings preview needs
+    // unmodified PDF tiles once a user starts trying different colors.
+    fn update_paper(&mut self, desired: Option<u32>, preview: bool) {
+        if self.paper == desired {
+            return;
+        }
+        let next = if self.epub.is_none() && preview {
+            None
+        } else {
+            desired
+        };
+        if self.paper == next {
+            return;
+        }
+        if self.epub.is_none()
+            && self.paper.is_none()
+            && let Some(color) = next
+        {
+            // Applying the preview tints the existing tiles once in place.
+            let map = crate::settings::PaperMap::new(color);
+            for (_, tile) in &mut self.cache {
+                if let Some(tile) = tile {
+                    map.recolor(tile.pixels_mut());
+                }
+            }
+        } else {
+            self.cache.clear();
+            self.used = 0;
+        }
+        self.paper = next;
+        self.tiles.clear();
+        self.ahead.clear();
     }
     pub fn record(&self) -> Entry {
         Entry {
@@ -375,6 +427,9 @@ pub struct HistoryMetrics {
 }
 pub struct App {
     pub epub_font: ReaderFont,
+    pub prefs: crate::settings::Preferences,
+    pub system_dark: bool,
+    pub settings: Option<Box<crate::settings::Session>>,
     pub filter: Filter,
     pub query: String,
     wheel_delta: f64,
@@ -404,6 +459,9 @@ impl App {
         Self {
             lib: Library::new(path),
             epub_font: ReaderFont::default(),
+            prefs: Default::default(),
+            system_dark: false,
+            settings: None,
             filter: Filter::All,
             query: String::new(),
             wheel_delta: 0.,
@@ -493,6 +551,11 @@ impl App {
             .data
             .recent
             .iter()
+            .take(if self.filtering() {
+                usize::MAX
+            } else {
+                self.prefs.recent
+            })
             .enumerate()
             .filter_map(|(i, e)| {
                 let kind = match self.filter {
@@ -584,7 +647,7 @@ impl App {
         let list = if self.filtering() {
             self.recent_indices().len()
         } else {
-            self.lib.data.recent.len()
+            self.lib.data.recent.len().min(self.prefs.recent)
         };
         if list == 0 {
             return 0;
@@ -628,9 +691,14 @@ impl App {
                 && area != b.view.area
                 && matches!(b.view.zoom, Zoom::Width | Zoom::Page);
             b.view.resize(area, self.scale);
+            b.update_paper(
+                self.prefs.background(b.epub.is_some()),
+                self.settings.is_some(),
+            );
             if let Some(epub) = &b.epub {
                 b.view.set_layout(epub.effective(b.layout));
-                let spec = Spec::new(area, self.scale, &self.epub_font, self.dark, b.layout);
+                let spec = Spec::new(area, self.scale, &self.epub_font, self.dark, b.layout)
+                    .with_spacing(self.prefs.spacing);
                 if b.requested.as_ref().unwrap_or(&epub.spec) != &spec {
                     b.serial += 1;
                     b.hit = None;
@@ -663,10 +731,13 @@ impl App {
         self.relayout();
     }
     pub fn save(&mut self) {
+        if self.settings.is_some() {
+            return;
+        }
         // One new visit on open, then compare actual state, ignoring time.
         // A no-op checkpoint does not touch the file or acquire its lock.
         if let Some(b) = &mut self.book {
-            let current = b.record();
+            let current = b.stable_record();
             if b.last_record
                 .as_ref()
                 .is_none_or(|old| !old.same_reading(&current))
@@ -685,8 +756,12 @@ impl App {
     ) -> Option<&'static str> {
         // Always try both files. Retrying a partial failure must not repeat
         // the successful write or overwrite another window's newer settings.
+        self.finish_settings(false);
         self.save();
-        cfg.dark = self.dark;
+        cfg.preferences = self.prefs;
+        if !self.prefs.follow_system {
+            cfg.dark = self.dark;
+        }
         cfg.epub_font = self.epub_font.clone();
         let config_error = cfg.save_on_exit(path, saved).is_err();
         if !config_error {
@@ -713,6 +788,7 @@ impl App {
             self.notice = "请选择 PDF 或 EPUB 文件。".into();
             return;
         }
+        self.finish_settings(false);
         self.panel(Panel::None);
         let retry = !password.is_empty();
         let spec = Spec::new(
@@ -725,7 +801,8 @@ impl App {
                 .find(&path)
                 .map(|e| e.layout)
                 .unwrap_or_default(),
-        );
+        )
+        .with_spacing(self.prefs.spacing);
         match Worker::start(path.clone(), password, spec, wake) {
             Ok(worker) => {
                 self.opening = Some(Pending {
@@ -768,12 +845,21 @@ impl App {
                     let pos = if let Some(map) = &mut info.epub {
                         map.restore(saved.and_then(|e| e.epub_offset).unwrap_or(0))
                     } else {
-                        saved.map(|e| e.position).unwrap_or_default()
+                        saved.map(|e| e.position).unwrap_or_else(|| Position {
+                            zoom: self.prefs.zoom(),
+                            ..Default::default()
+                        })
                     };
                     // Use the final reading rectangle before clamping a saved
                     // anchor near the end of the last page.
                     let area = self.reading_area();
-                    let layout = saved.map(|e| e.layout).unwrap_or_default();
+                    let layout = saved.map(|e| e.layout).unwrap_or_else(|| {
+                        if info.epub.is_some() {
+                            ReadingLayout::default()
+                        } else {
+                            self.prefs.pdf_layout()
+                        }
+                    });
                     let effective = info.epub.as_ref().map_or(layout, |m| m.effective(layout));
                     let view = View::with_layout(info.dims, area, self.scale, pos, effective);
                     let mut marks = crate::bookmarks::Bookmarks::new(&self.lib.path, &p.path);
@@ -785,6 +871,8 @@ impl App {
                         navigation: Default::default(),
                         layout,
                         worker: p.worker,
+                        paper: self.prefs.background(info.epub.is_some()),
+                        restoring: None,
                         epub: info.epub,
                         picture: None,
                         picture_id: 0,
@@ -811,8 +899,10 @@ impl App {
         }
         if let Some(b) = self.book.as_mut() {
             while let Ok(event) = b.worker.rx.try_recv() {
-                if let Event::Image(key, pix) = event {
-                    repaint |= b.image(key, pix);
+                if let Event::Image(key, pix, paper) = event {
+                    if paper == b.paper {
+                        repaint |= b.image(key, pix);
+                    }
                     continue;
                 }
                 repaint = true;
@@ -834,6 +924,7 @@ impl App {
                         b.toc = info.toc;
                         b.epub = Some(map);
                         b.requested = None;
+                        b.restoring = None;
                         b.tiles.clear();
                         b.ahead.clear();
                         b.cache.clear();
@@ -1037,7 +1128,16 @@ impl App {
             }
             return;
         }
+        if self.settings.is_some() {
+            match action {
+                Cancel | Settings => self.finish_settings(false),
+                Setting(c) => self.setting(c),
+                _ => (),
+            }
+            return;
+        }
         match action {
+            Settings => self.show_settings(),
             Illustration(index) if self.panel == Panel::None => {
                 if let Some(b) = self.book.as_mut()
                     && b.requested.is_none()
@@ -1115,6 +1215,7 @@ impl App {
                 self.panel(Panel::None)
             }
             Theme => {
+                self.prefs.follow_system = false;
                 self.dark = !self.dark;
                 if self.is_epub() {
                     self.relayout()
@@ -1293,9 +1394,12 @@ impl App {
         }
     }
     pub fn wheel_pixels(&self, lines: f64) -> i32 {
-        (lines * 42. * self.scale).round() as i32
+        (lines * self.prefs.speed.choose([24., 42., 66.]) * self.scale).round() as i32
     }
     pub fn wheel(&mut self, x: i32, y: i32, lines: f64, horizontal: bool, zoom: bool) {
+        if self.settings.is_some() {
+            return;
+        }
         let area = crate::picture::area(self);
         if let Some(pic) = self.picture_mut() {
             pic.zoom(area, 1.2f64.powf(-lines / 3.), Some((x, y)));

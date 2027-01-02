@@ -70,6 +70,7 @@ pub struct Spec {
     h: i32,
     dpi: i32,
     dark: bool,
+    spacing: crate::settings::Spacing,
     pub paired: bool,
     pub original: bool,
 }
@@ -94,7 +95,15 @@ impl Spec {
             h: (area.h - 2 * (14. * scale).round() as i32).max(50),
             dpi: (96. * scale).round() as i32,
             dark,
+            spacing: Default::default(),
         }
+    }
+    pub fn with_spacing(mut self, spacing: crate::settings::Spacing) -> Self {
+        // Original layout always follows the publisher's spacing.
+        if !self.original {
+            self.spacing = spacing;
+        }
+        self
     }
     pub fn size(&self, heading: bool) -> i32 {
         let px = (self.font.points as i32 * self.dpi + 36) / 72;
@@ -321,8 +330,12 @@ impl<'a> Layout<'a> {
     }
     fn simple(&mut self, book: &'a Publication, spec: &Spec, map: &mut Map) -> Result<(), Event> {
         let em = spec.size(false);
-        let pad = (em * 2).min(spec.w / 12).max((spec.w - 38 * em) / 2);
-        let top = (em * 3 / 2).min(spec.h / 12);
+        let spacing = spec.spacing;
+        let edge = spacing.margin.choose([em, 2 * em, 3 * em]);
+        let divisor = spacing.margin.choose([18, 12, 8]);
+        let measure = spacing.margin.choose([44, 38, 32]);
+        let pad = edge.min(spec.w / divisor).max((spec.w - measure * em) / 2);
+        let top = (edge * 3 / 4).min(spec.h / divisor);
         let mut y = top;
         let mut fresh = true;
         let mut rows = 0;
@@ -344,7 +357,7 @@ impl<'a> Layout<'a> {
             let line_height = if block.heading {
                 size * 3 / 2
             } else {
-                (size * 17 + 5) / 10
+                (size * spacing.line.choose([14, 17, 20]) + 5) / 10
             };
             let mut indent = if !block.heading
                 && s.chars()
@@ -382,7 +395,11 @@ impl<'a> Layout<'a> {
                 s = s[len..].trim_start_matches(' ');
                 indent = 0;
             }
-            y += if block.heading { em * 2 / 3 } else { em / 3 };
+            y += if block.heading {
+                em * 2 / 3
+            } else {
+                spacing.paragraph.choose([0, em / 3, em * 2 / 3])
+            };
         }
         Ok(())
     }
@@ -420,11 +437,15 @@ impl<'a> Layout<'a> {
         book: &Publication,
         t: Tile,
         cached: &mut Option<(usize, tiny_skia::Pixmap)>,
+        custom: Option<u32>,
     ) -> Option<Raster> {
         let page = self.pages.get(t.page)?;
         let mut pic = Raster::new(t.w as u16, t.h as u16);
         let pixels = pic.pixels_mut();
-        let paper = if self.spec.dark {
+        let ink = custom.map(crate::settings::ink);
+        let paper = if let Some(rgb) = custom {
+            (rgb | 0xff000000).to_le_bytes()
+        } else if self.spec.dark {
             [39, 36, 32, 255]
         } else {
             (page.paper.unwrap_or(0xfffdfa) | 0xff000000).to_le_bytes()
@@ -433,7 +454,7 @@ impl<'a> Layout<'a> {
             p.copy_from_slice(&paper);
         }
         let clip = bx(t.x, t.y, t.w, t.h);
-        for &(area, rgb) in &page.fills {
+        for &(area, rgb) in page.fills.iter().filter(|_| custom.is_none()) {
             let rect = area.intersect(clip);
             if rect.w == 0 || rect.h == 0 {
                 continue;
@@ -488,15 +509,30 @@ impl<'a> Layout<'a> {
                     x: bounds.x,
                     y: bounds.y + bounds.h / 2,
                     face: 0,
-                    color: None,
+                    color: ink,
                     orientation: Orientation::Row,
                     note: false,
                 };
-                self.font.paint(pixels, t, &[msg], self.spec.dark)?;
+                self.font
+                    .paint(pixels, t, &[msg], self.spec.dark && custom.is_none())?;
             }
         }
         if !page.lines.is_empty() {
-            self.font.paint(pixels, t, &page.lines, self.spec.dark)?;
+            if let Some(color) = ink {
+                // Change only text and paper. Covers and illustrations retain
+                // their colors, and the original styled lines remain available.
+                let lines: Vec<_> = page
+                    .lines
+                    .iter()
+                    .map(|line| Line {
+                        color: Some(color),
+                        ..*line
+                    })
+                    .collect();
+                self.font.paint(pixels, t, &lines, false)?;
+            } else {
+                self.font.paint(pixels, t, &page.lines, self.spec.dark)?;
+            }
         }
         Some(pic)
     }
@@ -569,6 +605,7 @@ pub fn work(
     let mut texts = VecDeque::new();
     let mut search = None;
     let mut pending: Option<Spec> = None;
+    let mut paper = None;
     loop {
         if draws.is_empty() {
             cached = None;
@@ -647,7 +684,14 @@ pub fn work(
                     texts.clear();
                     search = None;
                 }
-                Task::Draw { tiles, .. } => draws = tiles.into(),
+                Task::Draw {
+                    tiles,
+                    paper: color,
+                    ..
+                } => {
+                    paper = color;
+                    draws = tiles.into()
+                }
                 Task::Text(t) => texts = t.into(),
                 Task::Find(q) => search = q,
             }
@@ -657,11 +701,11 @@ pub fn work(
         }
         let event = if let Some(tile) = draws.pop_front() {
             let pic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                layout.paint(&book, tile, &mut cached)
+                layout.paint(&book, tile, &mut cached, paper)
             }))
             .ok()
             .flatten();
-            Event::Image(tile, pic)
+            Event::Image(tile, pic, paper)
         } else if let Some(i) = texts.pop_front() {
             if i >= layout.pages.len() {
                 continue;
@@ -787,7 +831,7 @@ mod typography_tests {
             h: layout.spec.h,
             rot: 0,
         };
-        let pix = layout.paint(&publication, tile, &mut None).unwrap();
+        let pix = layout.paint(&publication, tile, &mut None, None).unwrap();
         let pixel = |x: i32, y: i32| {
             let i = ((line.y + y) * tile.w + line.x + x) as usize * 4;
             &pix.pixels()[i..i + 4]

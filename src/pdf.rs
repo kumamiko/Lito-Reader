@@ -55,7 +55,7 @@ pub enum Event {
     Opened(Info),
     Failed(String),
     Password,
-    Image(Tile, Option<Raster>),
+    Image(Tile, Option<Raster>, Option<u32>),
     Picture(u64, Option<tiny_skia::Pixmap>),
     Text(usize, PageText),
     Found(u64, Option<Hit>),
@@ -64,7 +64,11 @@ pub enum Task {
     BookmarkTitle(u64, usize),
     Picture(u64, usize),
     Reflow(crate::epub::Spec),
-    Draw { tiles: Vec<Tile>, defer: bool },
+    Draw {
+        tiles: Vec<Tile>,
+        defer: bool,
+        paper: Option<u32>,
+    },
     Text(Vec<usize>),
     Find(Option<Lookup>),
 }
@@ -456,6 +460,7 @@ fn work(
     let settings = settings();
     let mut targets: VecDeque<Tile> = VecDeque::new();
     let mut deferred = false;
+    let mut paper = None;
     let mut text_pages: VecDeque<usize> = VecDeque::new();
     let mut search: Option<Lookup> = None;
 
@@ -506,7 +511,12 @@ fn work(
                         }
                     }
                     Task::Reflow(_) | Task::Picture(..) => (),
-                    Task::Draw { tiles, defer } => {
+                    Task::Draw {
+                        tiles,
+                        defer,
+                        paper: color,
+                    } => {
+                        paper = color;
                         deferred = defer && !tiles.is_empty();
                         targets = tiles.into();
                     }
@@ -518,12 +528,15 @@ fn work(
                 continue;
             }
             let idx = if let Some(t) = targets.pop_front() {
-                let bitmap =
+                let mut bitmap =
                     catch_unwind(AssertUnwindSafe(|| render(&pdf, t, &settings, &cache))).ok();
+                if let (Some(color), Some(pic)) = (paper, bitmap.as_mut()) {
+                    crate::settings::PaperMap::new(color).recolor(pic.pixels_mut());
+                }
                 if bitmap.is_none() {
                     cache = RenderCache::new();
                 }
-                if !emit(Event::Image(t, bitmap)) {
+                if !emit(Event::Image(t, bitmap, paper)) {
                     break 'document;
                 }
 

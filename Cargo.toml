@@ -1,6 +1,6 @@
 [package]
 name = "lito-reader"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.94"
 description = "A portable, read-only PDF and EPUB reader for Windows"
@@ -33,7 +33,7 @@ windows-sys = { version = "0.59.0", features = [
  "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security",
  "Win32_System_SystemServices","Win32_UI_Controls", "Win32_Graphics_Dwm",
  "Win32_System_Memory", "Win32_System_DataExchange","Win32_System_SystemInformation",
- "Win32_System_Ole"
+ "Win32_System_Ole", "Win32_System_Registry"
 ] }
 
 [target.'cfg(not(windows))'.dev-dependencies]

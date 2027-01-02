@@ -6,6 +6,7 @@ use crate::{
     draw::{Align, Layout, colors},
     history::{self, Config},
     motion::Motion,
+    settings::Control,
     shortcuts, tooltip, ui,
     view::{Box2, bx},
 };
@@ -47,11 +48,41 @@ use windows_sys::{
 const READY: u32 = WM_APP + 11;
 const PICK: u32 = WM_APP + 12;
 const FONTPICK: u32 = WM_APP + 13;
+const COLORPICK: u32 = WM_APP + 14;
+const DRAWER: usize = 6;
 const CHECKPOINT: usize = 1;
 const FLASH: usize = 2;
 const SELECT_SCROLL: usize = 3;
 const STARTUP: usize = 4;
 const MOTION: usize = 5;
+unsafe fn windows_dark() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let mut light = 1u32;
+    let mut len = size_of::<u32>() as u32;
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("AppsUseLightTheme"),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&raw mut light).cast(),
+        &mut len,
+    ) == ERROR_SUCCESS
+        && light == 0
+}
+
+unsafe fn choose_color(hwnd: HWND, initial: u32) -> Option<u32> {
+    let mut colors = [0xffffff; 16];
+    let mut picker = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: rgb(initial),
+        lpCustColors: colors.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..zeroed()
+    };
+    (ChooseColorW(&mut picker) != 0).then(|| rgb(picker.rgbResult))
+}
 unsafe fn animations_enabled() -> bool {
     let mut enabled: BOOL = 1;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0);
@@ -269,6 +300,8 @@ struct Host {
     drag: Option<Drag>,
     transition: Option<Motion>,
     animate: bool,
+    slide_start: Option<Instant>,
+    checkpoint_ms: u32,
     copy_sequence: u32,
     pressed: Action,
     tracking: bool,
@@ -355,6 +388,11 @@ impl Host {
         self.dismiss_tip();
         self.stop_motion();
         self.remember();
+        if self.a.settings.is_some() {
+            self.a.finish_settings(false);
+            self.theme();
+            self.end_slide();
+        }
         self.a
             .save_on_exit(&mut self.cfg, &mut self.saved, &self.cfg_path)
     }
@@ -373,6 +411,26 @@ impl Host {
             (&bg as *const u32).cast(),
             4,
         );
+    }
+    unsafe fn update_checkpoint(&mut self) {
+        let interval = self.a.prefs.checkpoint_ms();
+        if self.checkpoint_ms == interval {
+            return;
+        }
+        if interval == 0 {
+            KillTimer(self.hwnd, CHECKPOINT);
+        } else if SetTimer(self.hwnd, CHECKPOINT, interval, None) == 0 {
+            return;
+        }
+        self.checkpoint_ms = interval;
+    }
+    unsafe fn end_slide(&mut self) {
+        if self.slide_start.take().is_some() {
+            KillTimer(self.hwnd, DRAWER);
+        }
+        if let Some(s) = self.a.settings.as_mut() {
+            s.slide = 1.;
+        }
     }
     unsafe fn stop_motion(&mut self) {
         if self.transition.take().is_some() {
@@ -397,6 +455,11 @@ impl Host {
         // High-resolution deltas already describe continuous movement.
         // Text selection and the EPUB page/size controls require direct input.
         if self.animate
+            && if zoom {
+                self.a.prefs.smooth_zoom
+            } else {
+                self.a.prefs.smooth_scroll
+            }
             && self.drag.is_none()
             && self.a.opening.is_none()
             && lines.abs() >= 3.
@@ -739,8 +802,48 @@ impl Host {
     }
     unsafe fn execute(&mut self, act: Action) {
         use Action::*;
+        if self.a.settings.is_some() || act == Settings {
+            if self.drag.is_some() {
+                return;
+            }
+            self.dismiss_tip();
+            self.stop_motion();
+            let was_open = self.a.settings.is_some();
+            let dark = self.a.dark;
+            match act {
+                Setting(Control::Pick | Control::Font) if was_open => {
+                    PostMessageW(
+                        self.hwnd,
+                        if act == Setting(Control::Pick) {
+                            COLORPICK
+                        } else {
+                            FONTPICK
+                        },
+                        0,
+                        0,
+                    );
+                    return;
+                }
+                _ => self.a.act(act),
+            }
+            if self.a.dark != dark {
+                self.theme();
+            }
+            if let Some(s) = self.a.settings.as_mut() {
+                if !was_open && self.animate && SetTimer(self.hwnd, DRAWER, 12, Option::None) != 0 {
+                    self.slide_start = Some(Instant::now());
+                    s.slide = 0.;
+                }
+            } else if was_open {
+                self.end_slide();
+                self.update_checkpoint();
+            }
+            self.refresh();
+            return;
+        }
         if matches!(act, Plus | Minus)
             && self.animate
+            && self.a.prefs.smooth_zoom
             && self.drag.is_none()
             && self.a.opening.is_none()
             && let Some(b) = &self.a.book
@@ -821,6 +924,38 @@ impl Host {
         }
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
+        if let Some(s) = self.a.settings.as_mut() {
+            if msg.message == WM_SYSKEYDOWN {
+                return key == VK_RETURN;
+            }
+            if msg.lParam & shortcuts::WAS_DOWN != 0
+                && matches!(key, VK_RETURN | VK_SPACE | VK_OEM_COMMA | VK_ESCAPE)
+            {
+                return true;
+            }
+            match key {
+                VK_ESCAPE => self.execute(Cancel),
+                VK_OEM_COMMA if ctrl => self.execute(Cancel),
+                VK_RETURN | VK_SPACE => {
+                    let control = s.focus.unwrap_or(Control::Apply);
+                    self.execute(Setting(control));
+                }
+                VK_TAB if ctrl => {
+                    s.switch_tab(shift);
+                    self.redraw();
+                }
+                VK_LEFT | VK_RIGHT => {
+                    s.switch_tab(key == VK_LEFT);
+                    self.redraw();
+                }
+                VK_TAB | VK_UP | VK_DOWN => {
+                    s.move_focus(&self.layout, key == VK_UP || (key == VK_TAB && shift));
+                    self.redraw();
+                }
+                _ => (),
+            }
+            return true;
+        }
         if self.a.picture().is_some() && msg.message == WM_KEYDOWN {
             match key {
                 VK_ESCAPE | VK_RETURN => self.execute(Cancel),
@@ -1137,6 +1272,12 @@ impl Host {
     }
     unsafe fn press(&mut self, x: i32, y: i32) {
         let action = self.layout.at(x, y);
+        if let Some(s) = self.a.settings.as_mut() {
+            s.focus = None;
+            if !matches!(action, Action::Setting(_) | Action::Cancel) {
+                return;
+            }
+        }
         if !matches!(action, Action::Plus | Action::Minus) {
             self.stop_motion();
         }
@@ -1287,7 +1428,15 @@ impl Host {
         match msg {
             WM_SETTINGCHANGE => {
                 self.animate = animations_enabled();
+                let old = self.a.dark;
+                self.a.system_theme(windows_dark());
+                if old != self.a.dark {
+                    self.theme();
+                    self.refresh();
+                }
                 if !self.animate {
+                    self.end_slide();
+                    self.redraw();
                     self.stop_motion();
                 }
                 return None;
@@ -1339,7 +1488,7 @@ impl Host {
                 let mut buf = vec![0u16; (n + 1) as usize];
                 let len = DragQueryFileW(h, 0, buf.as_mut_ptr(), n + 1);
                 DragFinish(h);
-                if len != 0 {
+                if len != 0 && self.a.settings.is_none() {
                     self.start(
                         OsString::from_wide(&buf[..len as usize]).into(),
                         String::new(),
@@ -1366,7 +1515,19 @@ impl Host {
                     self.redraw();
                 }
             }
-            WM_TIMER if w == CHECKPOINT => {
+            WM_TIMER if w == DRAWER => {
+                if let (Some(start), Some(s)) = (self.slide_start, self.a.settings.as_mut()) {
+                    let t = (start.elapsed().as_secs_f64() / 0.16).min(1.);
+                    s.slide = 1. - (1. - t).powi(3);
+                    if t >= 1. {
+                        self.end_slide();
+                    }
+                    self.redraw();
+                } else {
+                    self.end_slide();
+                }
+            }
+            WM_TIMER if w == CHECKPOINT && self.checkpoint_ms != 0 => {
                 let previous_error = self.a.write_error;
                 self.a.save();
                 if previous_error != self.a.write_error {
@@ -1468,7 +1629,7 @@ impl Host {
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 if !matches!(
                     self.a.panel,
-                    Panel::Help | Panel::Clear | Panel::Password | Panel::Layout
+                    Panel::Help | Panel::Clear | Panel::Password | Panel::Layout | Panel::Settings
                 ) {
                     let (x, y) = mouse(l);
                     let mut pt = POINT { x, y };
@@ -1607,6 +1768,20 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }
         // File dialogs pump a nested message loop. Enter it without a mutable
         // host borrow so painting, timers and PDF callbacks remain available.
+        COLORPICK => {
+            if let Some(Some(current)) = with_host(|h| {
+                h.a.settings
+                    .as_ref()
+                    .map(|_| h.a.prefs.paper.unwrap_or(0xfff9ed))
+            }) && let Some(chosen) = choose_color(hwnd, current)
+            {
+                with_host(|h| {
+                    h.a.setting(Control::Paper(Some(chosen)));
+                    h.refresh();
+                });
+            }
+            return 0;
+        }
         FONTPICK => {
             if let Some(font) = with_host(|h| h.a.epub_font.clone())
                 && let Some(font) = crate::font_dialog::choose(hwnd, font)
@@ -1693,7 +1868,7 @@ pub fn run() {
             return;
         }
         let mut app = App::new(dir.join("history.json"), cfg.dark);
-        app.epub_font = cfg.epub_font.clone().checked();
+        app.load_settings(&cfg, windows_dark());
         let mut state = Host {
             hwnd,
             icons: [null_mut(); 2],
@@ -1711,6 +1886,8 @@ pub fn run() {
             drag: None,
             transition: None,
             animate: animations_enabled(),
+            slide_start: None,
+            checkpoint_ms: 0,
             copy_sequence: 0,
             pressed: Action::None,
             tracking: false,
@@ -1723,7 +1900,7 @@ pub fn run() {
         HOST.with(|h| *h.borrow_mut() = Some(state));
         // A fixed interval also protects long, uninterrupted scroll sessions.
         // Neither the renderer nor input handlers reset the clock.
-        SetTimer(hwnd, CHECKPOINT, history::CHECKPOINT_MS, None);
+        with_host(|h| h.update_checkpoint());
         DragAcceptFiles(hwnd, 1);
         // Opening from Explorer starts in the hidden window at its final size.
         // Continue processing READY messages normally instead of blocking on I/O.

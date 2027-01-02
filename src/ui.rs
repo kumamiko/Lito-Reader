@@ -184,6 +184,9 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
             );
         }
     }
+    if let Some(session) = &app.settings {
+        crate::settings_ui::render(&mut p, session);
+    }
     p.layout
 }
 fn percent(f: f64) -> String {
@@ -361,7 +364,15 @@ fn home(p: &mut PaintUi) {
         let header = origin + metrics.heading_top;
         p.text(
             bx(x + d(1), header, width - d(120), d(32)),
-            format!("阅读历史   {}", recent.len()),
+            if !a.filtering() && recent.len() < a.lib.data.recent.len() {
+                format!(
+                    "阅读历史   最近 {} 条，共 {} 条",
+                    recent.len(),
+                    a.lib.data.recent.len()
+                )
+            } else {
+                format!("阅读历史   {}", recent.len())
+            },
             15,
             true,
             c.fg,
@@ -498,14 +509,15 @@ fn home(p: &mut PaintUi) {
     p.rect(bx(0, 0, w, hh), c.surface);
     p.rect(bx(0, hh - 1, w, 1), c.line);
     p.logo(bx(d(16), (hh - d(26)) / 2, d(26), d(26)));
-    p.text(bx(d(51), 0, w - d(260), hh), TITLE, 16, true, c.fg, Left);
+    p.text(bx(d(51), 0, w - d(280), hh), TITLE, 16, true, c.fg, Left);
     let button = d(28);
     let by = (hh - button) / 2;
-    p.button(bx(w - d(76), by, button, button), Theme, false);
+    p.button(bx(w - d(108), by, button, button), Theme, false);
+    p.button(bx(w - d(76), by, button, button), Settings, false);
     p.button(bx(w - d(44), by, button, button), Help, false);
     if a.show_filters() {
         filters(p);
-        p.solid(bx(w - d(188), by, d(100), button), Open, "打开文件")
+        p.solid(bx(w - d(220), by, d(100), button), Open, "打开文件")
     }
 }
 fn query_rect(a: &App) -> Box2 {
@@ -647,7 +659,9 @@ fn preview(p: &mut PaintUi, b: &Document, i: usize, r: Box2, area: Box2) {
     if best.is_none_or(|(_, n)| n < i64::from(visible.w) * i64::from(visible.h)) {
         p.rect(
             visible,
-            if b.epub.is_some() && p.a.dark {
+            if let Some(paper) = b.paper {
+                paper
+            } else if b.epub.is_some() && p.a.dark {
                 0x202427
             } else {
                 0xffffff
@@ -716,6 +730,27 @@ fn pages(p: &mut PaintUi, b: &Document) {
                 }
             } else {
                 p.text(clip, "此区域无法渲染", 14, false, 0xa3483e, Center)
+            }
+        }
+    }
+    // The original cached pixels let the user try several backgrounds
+    // instantly. Committed colors are already applied to the cached tiles.
+    if p.a.settings.is_some()
+        && b.epub.is_none()
+        && b.paper.is_none()
+        && let Some(rgb) = p.a.prefs.background(false)
+    {
+        let table = crate::settings::PaperMap::new(rgb);
+        let stride = p.a.w as usize * 4;
+        let buf = p.pix.data_mut();
+        for i in v.visible() {
+            let clip = v.rect(i).intersect(a).intersect(bx(0, 0, p.a.w, p.a.h));
+            if clip.w <= 0 {
+                continue;
+            }
+            for y in clip.y..clip.bottom() {
+                let start = y as usize * stride + clip.x as usize * 4;
+                table.recolor(&mut buf[start..start + clip.w as usize * 4]);
             }
         }
     }
@@ -1040,20 +1075,24 @@ fn reader(p: &mut PaintUi, b: &Document) {
         54
     });
     let pad = d(if compact { 4 } else { 9 });
-    let buttons = if small {
-        13
-    } else if compact {
-        15
-    } else {
-        16
-    };
+    let leading = [History, Open, Sidebar, PageLayout];
+    let trailing = [Full, Settings, Help, Theme, Find, TextMode, Rotate]
+        .into_iter()
+        .filter(|&act| match act {
+            Rotate => !epub && !small,
+            Theme => !small,
+            Help => !compact,
+            _ => true,
+        });
+    let center_buttons = if epub { 4 } else { 6 };
+    let buttons = (leading.len() + trailing.clone().count()) as i32 + center_buttons;
     let margin = d(8);
     let step =
         d(if small { 26 } else { 28 }).min((w - field - zoom - 2 * pad - 2 * margin) / buttons);
     let sy = (h - step) / 2;
     let mut left = margin;
     let mut right = w - margin;
-    for act in [History, Open, Sidebar, PageLayout] {
+    for act in leading {
         p.button(
             bx(left, sy, step, step),
             act,
@@ -1062,13 +1101,7 @@ fn reader(p: &mut PaintUi, b: &Document) {
         );
         left += step;
     }
-    for act in [Full, Help, Theme, Find, TextMode, Rotate] {
-        if (epub && act == Rotate)
-            || (compact && act == Help)
-            || (small && matches!(act, Theme | Rotate))
-        {
-            continue;
-        }
+    for act in trailing {
         right -= step;
         p.button(
             bx(right, sy, step, step),
@@ -1076,7 +1109,7 @@ fn reader(p: &mut PaintUi, b: &Document) {
             (act == Find && a.panel == Panel::Search) || (act == TextMode && b.selection.is_some()),
         )
     }
-    let span = if epub { 4 } else { 6 } * step + field + zoom + 2 * pad;
+    let span = center_buttons * step + field + zoom + 2 * pad;
     let mut x = ((w - span) / 2).min(right - span).max(left);
     p.button(bx(x, sy, step, step), Prev, false);
     x += step;
@@ -1247,6 +1280,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("切换布局 / 布局菜单", "L / Ctrl + L"),
     ("添加或移除当前位置的书签", "B"),
     ("返回 / 前进", "Alt + ← / Alt + →"),
+    ("打开设置", "Ctrl + ,"),
     ("关闭面板或退出全屏", "Esc"),
 ];
 
@@ -1258,7 +1292,7 @@ fn modal(p: &mut PaintUi) {
     let cy = a.h / 2;
     let clear = a.panel == Panel::Clear;
     let compact = !clear && a.h < d(416);
-    let header = d(if compact { 36 } else { 58 });
+    let header = d(if compact { 34 } else { 58 });
     let footer = d(if compact { 4 } else { 14 });
     let count = SHORTCUTS.len() as i32;
     let w = d(if clear { 400 } else { 492 }).min(a.w - d(24));

@@ -370,6 +370,8 @@ pub struct Config {
     pub maximized: bool,
     pub dark: bool,
     pub epub_font: crate::epub::ReaderFont,
+    #[serde(skip_serializing_if = "crate::settings::Preferences::is_default")]
+    pub preferences: crate::settings::Preferences,
 }
 impl Config {
     pub fn read(path: &Path) -> Self {
@@ -393,8 +395,14 @@ impl Config {
             Err(e) => return Err(e),
         };
         let mut merged = self.clone();
-        if self.dark == original.dark {
+        merged
+            .preferences
+            .merge(original.preferences, latest.preferences);
+        if (self.dark, self.preferences.follow_system)
+            == (original.dark, original.preferences.follow_system)
+        {
             merged.dark = latest.dark;
+            merged.preferences.follow_system = latest.preferences.follow_system;
         }
         if self.epub_font == original.epub_font {
             merged.epub_font = latest.epub_font.clone();
