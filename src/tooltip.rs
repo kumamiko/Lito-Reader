@@ -45,8 +45,21 @@ pub fn hint(a: &App, action: Action) -> Option<Hint> {
         TextMode => ("选择文本", "V"),
         Find if a.book.is_none() => ("搜索阅读历史", "Ctrl + F"),
         Find => ("查找文字", "Ctrl + F"),
-        Sidebar if a.sidebar => ("收起目录", "Ctrl + B"),
-        Sidebar => ("打开目录", "Ctrl + B"),
+        Sidebar if a.sidebar => ("收起目录与书签", "Ctrl + B"),
+        Sidebar => ("打开目录与书签", "Ctrl + B"),
+        SidebarTab(false) => ("查看目录与页面", ""),
+        SidebarTab(true) => ("查看这本书的书签", ""),
+        ToggleBookmark
+            if a.book
+                .as_ref()
+                .is_some_and(|b| b.marks.at(b.location()).is_some()) =>
+        {
+            ("移除当前书签", "B")
+        }
+        ToggleBookmark => ("添加当前位置的书签", "B"),
+        RenameBookmark(_) => ("重命名书签", ""),
+        DeleteBookmark(_) => ("移除这条书签", ""),
+        Submit if matches!(a.panel, Panel::Rename(_)) => ("保存书签名称", "Enter"),
         Go => ("跳转到指定页", "Ctrl + G"),
         PageLayout if a.is_epub() => ("阅读布局 · 栏数与排版", "Ctrl + L"),
         PageLayout => ("阅读布局 · 单页或双页", "Ctrl + L"),

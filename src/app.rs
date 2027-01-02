@@ -41,6 +41,14 @@ pub enum Action {
     Direction(bool),
     TextMode,
     Sidebar,
+    SidebarTab(bool),
+    ToggleBookmark,
+    OpenBookmark(u64),
+    RenameBookmark(u64),
+    DeleteBookmark(u64),
+    Back,
+    Forward,
+    End,
     Find,
     Go,
     Prev,
@@ -78,6 +86,7 @@ pub enum Panel {
     Filter,
     Page,
     Password,
+    Rename(u64),
     Help,
     Clear,
     Layout,
@@ -86,11 +95,13 @@ impl Panel {
     pub fn edit(self) -> bool {
         matches!(
             self,
-            Self::Filter | Self::Search | Self::Page | Self::Password
+            Self::Filter | Self::Search | Self::Page | Self::Password | Self::Rename(_)
         )
     }
 }
 pub struct Book {
+    pub marks: crate::bookmarks::Bookmarks,
+    pub navigation: crate::bookmarks::Navigation,
     pub layout: ReadingLayout,
     pub epub: Option<epub::Map>,
     pub picture: Option<crate::picture::Picture>,
@@ -100,7 +111,7 @@ pub struct Book {
     pub path: PathBuf,
     pub view: View,
     pub toc: Vec<Chapter>,
-    selected_chapter: Option<usize>,
+    pub(crate) selected_chapter: Option<usize>,
     pub tiles: Vec<Tile>,
     ahead: Vec<Tile>,
     pub cache: VecDeque<(Tile, Option<Pixmap>)>,
@@ -371,6 +382,7 @@ pub struct App {
     pub controls_hidden: bool,
     window_controls_hidden: bool,
     pub sidebar: bool,
+    pub show_marks: bool,
     pub toc_y: i32,
     pub home_y: i32,
     pub hover: Action,
@@ -399,6 +411,7 @@ impl App {
             controls_hidden: false,
             window_controls_hidden: false,
             sidebar: false,
+            show_marks: false,
             toc_y: 0,
             home_y: 0,
             hover: Action::None,
@@ -542,8 +555,10 @@ impl App {
     // Reuse the toolbar for transient EPUB input, keeping the same page
     // numbers and search coordinates before and after confirming.
     pub fn inline_editor(&self) -> bool {
-        self.is_epub()
-            && (self.panel == Panel::Page || self.panel == Panel::Search && !self.controls_hidden)
+        matches!(self.panel, Panel::Rename(_))
+            || self.is_epub()
+                && (self.panel == Panel::Page
+                    || self.panel == Panel::Search && !self.controls_hidden)
     }
     pub fn area(&self) -> Box2 {
         let top = self.bar()
@@ -578,6 +593,10 @@ impl App {
     }
     pub fn toc_max(&self) -> i32 {
         self.book.as_ref().map_or(0, |b| {
+            if self.show_marks {
+                return (b.marks.items.len() as i32 * self.d(52) + self.d(96) - self.area().h)
+                    .max(0);
+            }
             let n = if b.toc.is_empty() {
                 b.view.pages.len()
             } else {
@@ -705,6 +724,7 @@ impl App {
                     self.lib.refresh();
                     self.book = None;
                     self.sidebar = false;
+                    self.show_marks = false;
                     self.locked = None;
                     self.panel = Panel::None;
                     self.toc_y = 0;
@@ -722,7 +742,11 @@ impl App {
                     let layout = saved.map(|e| e.layout).unwrap_or_default();
                     let effective = info.epub.as_ref().map_or(layout, |m| m.effective(layout));
                     let view = View::with_layout(info.dims, area, self.scale, pos, effective);
+                    let mut marks = crate::bookmarks::Bookmarks::new(&self.lib.path, &p.path);
+                    let fault = marks.reload().err();
                     self.book = Some(Book {
+                        marks,
+                        navigation: Default::default(),
                         layout,
                         worker: p.worker,
                         epub: info.epub,
@@ -745,7 +769,7 @@ impl App {
                     });
                     self.relayout();
                     self.dirty = true;
-                    self.notice.clear();
+                    self.notice = fault.unwrap_or_default().into();
                 }
                 _ => (),
             }
@@ -783,6 +807,11 @@ impl App {
                         b.refresh();
                         self.dirty = true;
                     }
+                    Event::BookmarkTitle(id, text) => {
+                        if let Err(err) = b.marks.fill_title(id, &text) {
+                            self.notice = err.into();
+                        }
+                    }
                     Event::Picture(id, image) => {
                         if let Some(picture) = &mut b.picture
                             && picture.id == id
@@ -810,6 +839,7 @@ impl App {
                         b.finding = false;
                         b.hit = hit.filter(|h| h.page < b.view.pages.len());
                         if let Some(h) = &b.hit {
+                            let before = b.location();
                             b.view.go(h.page);
                             if b.epub.is_none()
                                 && let Some(r) = b.hit_rects().first()
@@ -832,6 +862,7 @@ impl App {
                             }
                             self.dirty = true;
                             b.refresh();
+                            b.remember(before);
                         } else {
                             self.notice = if b.epub.is_some() {
                                 "未找到匹配的文字。"
@@ -912,6 +943,46 @@ impl App {
             let p = (v.percent() * factor).clamp(10., 800.);
             v.zoom_at(Zoom::Percent((p * 10.).round() / 10.), center)
         })
+    }
+    pub fn refresh_bookmarks(&mut self) {
+        if let Some(b) = &mut self.book {
+            if let Err(err) = b.marks.reload() {
+                self.notice = err.into();
+            }
+            self.toc_y = self.toc_y.clamp(0, self.toc_max());
+        }
+    }
+    fn reveal_side_row(&mut self) {
+        if self.side() == 0 {
+            return;
+        }
+        if let Some(b) = &self.book {
+            let (row, h) = if self.show_marks {
+                let location = b.location();
+                let i = b.marks.at(location).unwrap_or_else(|| {
+                    b.marks
+                        .items
+                        .partition_point(|m| b.mark_page(m).is_some_and(|p| p < b.view.current()))
+                });
+                (i, self.d(52))
+            } else {
+                (b.current_chapter().unwrap_or(0), self.d(36))
+            };
+            self.toc_y = (row as i32 * h - self.area().h / 3).clamp(0, self.toc_max());
+        }
+    }
+    pub fn rename_bookmark(&mut self, name: &str) {
+        if let Panel::Rename(id) = self.panel
+            && let Some(b) = &mut self.book
+        {
+            match b.marks.rename(id, name) {
+                Ok(()) => {
+                    self.panel(Panel::None);
+                    self.notice = crate::bookmarks::RENAMED.into();
+                }
+                Err(err) => self.notice = err.into(),
+            }
+        }
     }
     pub fn act(&mut self, action: Action) {
         use Action::*;
@@ -1078,25 +1149,101 @@ impl App {
                 self.hover = Action::None;
                 self.panel(Panel::None);
             }
+            SidebarTab(marks) if self.book.is_some() => {
+                if matches!(self.panel, Panel::Rename(_)) {
+                    self.panel(Panel::None);
+                }
+                self.show_marks = marks;
+                self.hover = None;
+                if marks {
+                    self.refresh_bookmarks();
+                }
+                self.reveal_side_row();
+            }
+            ToggleBookmark | DeleteBookmark(_)
+                if self.book.is_some()
+                    && !matches!(self.panel, Panel::Password | Panel::Rename(_)) =>
+            {
+                let b = self.book.as_mut().unwrap();
+                let result = if let DeleteBookmark(id) = action {
+                    b.marks.remove(id).map(|_| crate::bookmarks::REMOVED)
+                } else {
+                    b.toggle_bookmark()
+                };
+                self.notice = result.unwrap_or_else(|e| e).into();
+                self.hover = None;
+                if self.show_marks {
+                    if action == ToggleBookmark {
+                        self.reveal_side_row();
+                    }
+                    self.toc_y = self.toc_y.min(self.toc_max());
+                }
+            }
+            RenameBookmark(id)
+                if self.side() > 0
+                    && self.show_marks
+                    && self
+                        .book
+                        .as_ref()
+                        .is_some_and(|b| b.marks.get(id).is_some()) =>
+            {
+                self.panel(Panel::Rename(id));
+            }
+            Back | Forward | OpenBookmark(_)
+                if self.book.is_some()
+                    && matches!(self.panel, Panel::None | Panel::Search | Panel::Page) =>
+            {
+                if self.panel != Panel::None {
+                    self.panel(Panel::None);
+                }
+                let b = self.book.as_mut().unwrap();
+                if let OpenBookmark(id) = action {
+                    let Some(mark) = b.marks.get(id).filter(|m| b.mark_page(m).is_some()) else {
+                        self.notice = "无法定位书签，书籍内容可能已改变。".into();
+                        return;
+                    };
+                    let location = mark.location;
+                    let before = b.location();
+                    b.restore_location(location);
+                    b.remember(before);
+                } else if !b.navigate(action == Forward) {
+                    self.notice = if action == Forward {
+                        "没有可前进的位置"
+                    } else {
+                        "没有可返回的位置"
+                    }
+                    .into();
+                    return;
+                }
+                self.dirty = true;
+                self.wheel_delta = 0.;
+                self.reveal_side_row();
+            }
             Sidebar if self.book.is_some() => {
+                if matches!(self.panel, Panel::Rename(_)) {
+                    self.panel(Panel::None);
+                }
                 self.sidebar = self.controls_hidden || !self.sidebar;
                 self.controls_hidden = false;
                 self.relayout();
-                if self.sidebar
-                    && let Some(b) = &self.book
-                {
-                    let i = b.current_chapter().unwrap_or(0);
-                    self.toc_y =
-                        (i as i32 * self.d(36) - self.area().h / 3).clamp(0, self.toc_max())
+                if self.sidebar && self.show_marks {
+                    self.refresh_bookmarks();
                 }
+                self.reveal_side_row();
             }
             Go if self.book.is_some() => self.panel(Panel::Page),
             Find if self.book.is_some() => self.panel(Panel::Search),
-            Jump(i) => self.change(|v| v.go(i)),
-            Select(index) => {
+            Jump(_) | Select(_) | End => {
                 if let Some(b) = &mut self.book {
-                    b.select_chapter(index);
+                    let before = b.location();
+                    match action {
+                        Select(index) => b.select_chapter(index),
+                        Jump(i) => b.view.go(i),
+                        End => b.view.seek(1.),
+                        _ => unreachable!(),
+                    }
                     b.refresh();
+                    b.remember(before);
                     self.dirty = true;
                 }
             }

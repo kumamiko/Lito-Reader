@@ -91,7 +91,13 @@ pub fn render(app: &App, buf: &mut [u8]) -> Layout {
                 message.as_str(),
                 12,
                 false,
-                if message == crate::app::COPIED {
+                if matches!(
+                    message.as_str(),
+                    crate::app::COPIED
+                        | crate::bookmarks::ADDED
+                        | crate::bookmarks::REMOVED
+                        | crate::bookmarks::RENAMED
+                ) {
                     c.accent
                 } else if app.write_error || !app.notice.is_empty() {
                     c.warn
@@ -661,7 +667,6 @@ fn pages(p: &mut PaintUi, b: &Document) {
     let v = &b.view;
     let a = v.area;
     p.zone(a, Canvas);
-    let c = p.palette;
     for i in v.visible() {
         let r = v.rect(i);
         if let Some(map) = &b.epub
@@ -732,13 +737,60 @@ fn pages(p: &mut PaintUi, b: &Document) {
         );
     }
     if p.a.side() > 0 {
-        let d = |n| p.a.d(n);
-        let sw = p.a.side();
+        sidebar(p, b);
+    }
+}
+fn sidebar(p: &mut PaintUi, b: &Document) {
+    let app = p.a;
+    let v = &b.view;
+    let a = v.area;
+    let d = |n| app.d(n);
+    let c = p.palette;
+    let sw = app.side();
+    p.rect(bx(0, a.y, sw, a.h), c.surface);
+    p.rect(bx(sw - 1, a.y, 1, a.h), c.line);
+    let header = d(46);
+    let tab = d(68).min((sw - d(48)) / 2);
+    for (i, label) in [if b.toc.is_empty() { "页面" } else { "目录" }, "书签"]
+        .iter()
+        .enumerate()
+    {
+        let selected = app.show_marks == (i == 1);
+        let rect = bx(d(7) + i as i32 * tab, a.y + d(6), tab, d(33));
+        let action = SidebarTab(i == 1);
+        if app.hover == action {
+            p.rounded(rect.grow(-1), 6, c.hover);
+        }
+        p.text(
+            rect,
+            *label,
+            14,
+            selected,
+            if selected { c.accent } else { c.sub },
+            Center,
+        );
+        if selected {
+            p.rounded(
+                bx(rect.x + (rect.w - d(26)) / 2, rect.bottom(), d(26), d(3)),
+                2,
+                c.accent,
+            );
+        }
+        p.zone(rect, action);
+    }
+    let x = bx(sw - d(40), a.y + d(9), d(28), d(28));
+    if app.hover == Sidebar {
+        p.rounded(x, 6, c.hover);
+    }
+    p.icon(x, Cancel, c.sub, 16);
+    p.zone(x, Sidebar);
+    p.rect(bx(0, a.y + header - 1, sw - 1, 1), c.line);
+    let top = if app.show_marks { d(88) } else { header };
+    let side = bx(0, a.y + top, sw - 1, (a.h - top).max(0));
+    if app.show_marks {
+        bookmarks(p, b, side);
+    } else {
         let h = d(36);
-        p.rect(bx(0, a.y, sw, a.h), c.surface);
-        p.rect(bx(sw - 1, a.y, 1, a.h), c.line);
-        let header = d(46);
-        let side = bx(0, a.y + header, sw - 1, a.h - header);
         let index = b.current_chapter();
         let total = if b.toc.is_empty() {
             v.pages.len()
@@ -784,24 +836,179 @@ fn pages(p: &mut PaintUi, b: &Document) {
                 )
             }
         }
+    }
+    rail(
+        p,
+        bx(sw - d(10), side.y, d(10), side.h),
+        app.toc_y as i64,
+        app.toc_max() as i64,
+        TocTrack,
+    );
+}
+
+fn bookmarks(p: &mut PaintUi, b: &Document, side: Box2) {
+    let app = p.a;
+    let d = |n| app.d(n);
+    let c = p.palette;
+    let current = b.marks.at(b.location());
+    let toggle = bx(d(10), side.y - d(35), side.w - d(20), d(29));
+    let editing = matches!(app.panel, Panel::Rename(_));
+    p.rounded(
+        toggle,
+        6,
+        if app.hover == ToggleBookmark {
+            c.hover
+        } else {
+            c.soft
+        },
+    );
+    let offset = if side.w >= d(213) { d(14) } else { d(6) };
+    let icon = bx(toggle.x + offset, toggle.y, d(20), toggle.h);
+    p.icon(
+        icon,
+        if current.is_some() { Minus } else { Plus },
+        c.accent,
+        15,
+    );
+    p.text(
+        bx(
+            icon.right() + d(3),
+            toggle.y,
+            toggle.w - d(48) - offset,
+            toggle.h,
+        ),
+        if current.is_some() {
+            "移除当前书签"
+        } else {
+            "添加当前位置"
+        },
+        12,
+        true,
+        c.accent,
+        Left,
+    );
+    p.text(
+        bx(toggle.right() - offset - d(17), toggle.y, d(17), toggle.h),
+        "B",
+        12,
+        true,
+        c.accent,
+        Center,
+    );
+    if !editing {
+        p.zone(toggle, ToggleBookmark);
+    }
+    if b.marks.items.is_empty() {
+        let y = side.y + (side.h / 3).min(d(120));
+        let icon = bx((side.w - d(30)) / 2, y, d(30), d(30));
+        p.icon(icon, ToggleBookmark, c.sub, 24);
         p.text(
-            bx(d(17), a.y, sw - d(64), header),
-            if b.toc.is_empty() { "页面" } else { "目录" },
-            15,
+            bx(0, icon.bottom() + d(6), side.w, d(24)),
+            "还没有书签",
+            14,
             true,
             c.fg,
-            Left,
+            Center,
         );
-        let x = bx(sw - d(43), a.y + d(7), d(32), d(32));
-        p.icon(x, Cancel, c.sub, 17);
-        p.zone(x, Sidebar);
-        rail(
-            p,
-            bx(sw - d(10), side.y, d(10), side.h),
-            p.a.toc_y as i64,
-            p.a.toc_max() as i64,
-            TocTrack,
+        p.text(
+            bx(0, icon.bottom() + d(32), side.w, d(20)),
+            "按 B 保存当前位置",
+            12,
+            false,
+            c.sub,
+            Center,
         );
+        return;
+    }
+    let stride = d(52);
+    for (i, mark) in b
+        .marks
+        .items
+        .iter()
+        .enumerate()
+        .skip((app.toc_y / stride) as usize)
+    {
+        let y = side.y + i as i32 * stride - app.toc_y;
+        if y >= side.bottom() {
+            break;
+        }
+        let row = bx(d(7), y, side.w - d(17), stride - d(2)).intersect(side);
+        let open = OpenBookmark(mark.id);
+        let active = current == Some(i);
+        let hover = [open, RenameBookmark(mark.id), DeleteBookmark(mark.id)].contains(&app.hover);
+        if active || hover || app.panel == Panel::Rename(mark.id) {
+            p.rounded(row, 6, if active { c.soft } else { c.hover });
+        }
+        if !editing {
+            p.zone(row, open);
+        }
+        let fg = if active { c.accent } else { c.fg };
+        let x = row.x + d(28);
+        if y >= side.y && y + d(24) <= side.bottom() {
+            p.icon(
+                bx(row.x + d(6), y + d(4), d(20), d(20)),
+                ToggleBookmark,
+                if active { c.accent } else { c.sub },
+                15,
+            );
+            p.text(
+                bx(x, y + d(3), row.right() - x - d(8), d(21)),
+                &mark.title,
+                13,
+                active,
+                fg,
+                Left,
+            );
+        }
+        if y + d(23) >= side.y && y + d(49) <= side.bottom() {
+            let page = b.mark_page(mark).map_or_else(
+                || "页码无效".into(),
+                |i| {
+                    if let crate::bookmarks::Location::Pdf(pos) = mark.location
+                        && pos.in_page > 0.001
+                        && side.w >= d(215)
+                    {
+                        format!("第 {} 页  ·  {:.0}%", i + 1, pos.in_page.min(1.) * 100.)
+                    } else {
+                        format!("第 {} 页", i + 1)
+                    }
+                },
+            );
+            p.text(
+                bx(x, y + d(24), row.right() - x - d(59), d(21)),
+                page,
+                12,
+                false,
+                c.sub,
+                Left,
+            );
+            for (n, action) in [RenameBookmark(mark.id), DeleteBookmark(mark.id)]
+                .into_iter()
+                .enumerate()
+            {
+                let r = bx(
+                    row.right() - d(54) + n as i32 * d(25),
+                    y + d(23),
+                    d(24),
+                    d(24),
+                );
+                let on = app.hover == action;
+                if on {
+                    p.rounded(r, 5, c.surface);
+                }
+                let color = if on && n == 1 {
+                    c.warn
+                } else if on {
+                    c.accent
+                } else {
+                    c.sub
+                };
+                p.icon(r, action, color, 15);
+                if !editing {
+                    p.zone(r, action);
+                }
+            }
+        }
     }
 }
 fn reader(p: &mut PaintUi, b: &Document) {
@@ -989,6 +1196,7 @@ fn edit(p: &mut PaintUi) {
         match a.panel {
             Panel::Password => "文档密码",
             Panel::Search => "查找文字",
+            Panel::Rename(_) => "书签名称",
             _ => "跳转页码",
         },
         13,
@@ -1010,6 +1218,8 @@ fn edit(p: &mut PaintUi) {
             Submit,
             if a.panel == Panel::Page {
                 "跳转"
+            } else if matches!(a.panel, Panel::Rename(_)) {
+                "保存"
             } else {
                 "打开"
             },
@@ -1019,7 +1229,7 @@ fn edit(p: &mut PaintUi) {
 }
 const SHORTCUTS: &[(&str, &str)] = &[
     ("打开文件 / 返回历史", "Ctrl + O / Ctrl + H"),
-    ("打开目录 / 跳页", "Ctrl + B / Ctrl + G"),
+    ("目录与书签 / 跳页", "Ctrl + B / Ctrl + G"),
     ("查找文字", "Ctrl + F"),
     ("下一个 / 上一个结果", "F3 / Shift + F3"),
     ("切换文本选择 / 复制选区", "V / Ctrl + C"),
@@ -1035,6 +1245,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("进入或退出全屏", "F11 或 Alt + Enter"),
     ("打开或关闭快捷键帮助", "Ctrl + /"),
     ("切换布局 / 布局菜单", "L / Ctrl + L"),
+    ("添加或移除当前位置的书签", "B"),
+    ("返回 / 前进", "Alt + ← / Alt + →"),
     ("关闭面板或退出全屏", "Esc"),
 ];
 
@@ -1046,14 +1258,14 @@ fn modal(p: &mut PaintUi) {
     let cy = a.h / 2;
     let clear = a.panel == Panel::Clear;
     let compact = !clear && a.h < d(416);
-    let header = d(if compact { 40 } else { 58 });
-    let footer = d(if compact { 6 } else { 14 });
+    let header = d(if compact { 36 } else { 58 });
+    let footer = d(if compact { 4 } else { 14 });
     let count = SHORTCUTS.len() as i32;
     let w = d(if clear { 400 } else { 492 }).min(a.w - d(24));
     let h = if clear {
         d(190).min(a.h - d(20))
     } else {
-        (header + d(27 * count) + footer).min(a.h - d(if compact { 12 } else { 20 }))
+        (header + d(27 * count) + footer).min(a.h - d(if compact { 8 } else { 20 }))
     };
     let r = bx(cx - w / 2, cy - h / 2, w, h);
     let x = r.x + d(24);
@@ -1087,7 +1299,7 @@ fn modal(p: &mut PaintUi) {
         );
         p.text(
             bx(x, r.y + d(85), w - d(48), d(26)),
-            "原始文件会保留。",
+            "书签和原始文件会保留。",
             14,
             false,
             c.sub,
@@ -1101,7 +1313,10 @@ fn modal(p: &mut PaintUi) {
         p.zone(cancel, Cancel)
     } else {
         let space = h - header - footer;
-        let font = if space < d(20 * count) { 12 } else { 13 };
+        let font = (10..=13)
+            .rev()
+            .find(|&size| space / count >= d(size) + d(4))
+            .unwrap_or(10);
         let right = r.right() - d(24);
         let keys = cx + d(6);
         // Round the row boundaries independently to avoid accumulating

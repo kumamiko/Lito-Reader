@@ -150,7 +150,7 @@ impl Map {
             rtl: requested.rtl,
         }
     }
-    fn page(&self, offset: usize) -> usize {
+    pub(crate) fn page(&self, offset: usize) -> usize {
         self.starts
             .partition_point(|o| *o <= offset)
             .saturating_sub(1)
@@ -606,6 +606,23 @@ pub fn work(
         };
         for task in first.into_iter().chain(rx.try_iter()) {
             match task {
+                Task::BookmarkTitle(id, i) => {
+                    let text = layout
+                        .pages
+                        .get(i)
+                        .map(|p| {
+                            p.lines
+                                .iter()
+                                .filter(|line| !line.note)
+                                .flat_map(|line| line.text.chars())
+                                .take(60)
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    if !emit(Event::BookmarkTitle(id, text)) {
+                        return Ok(());
+                    }
+                }
                 Task::Picture(id, index) => {
                     let img = if cached.as_ref().is_some_and(|(idx, _)| *idx == index) {
                         cached.take().map(|(_, img)| img)

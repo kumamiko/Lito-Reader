@@ -341,6 +341,13 @@ impl<'a> PaintUi<'a> {
             Sidebar => {
                 "M4 3.5 H20 Q21 3.5 21 5 V19 Q21 20.5 19.5 20.5 H4 Q3 20.5 3 19 V5 Q3 3.5 4 3.5 Z M9 4 V20"
             }
+            ToggleBookmark => "M6 4 Q6 3 7 3 H17 Q18 3 18 4 V21 L12 17 L6 21 Z",
+            RenameBookmark(_) => {
+                "M4 16 L16 4 Q17 3 18 4 L20 6 Q21 7 20 8 L8 20 L3 21 Z M14 6 L18 10"
+            }
+            DeleteBookmark(_) => {
+                "M4 6 H20 M9 6 V3 H15 V6 M6 6 L7 20 H17 L18 6 M10 10 V16 M14 10 V16"
+            }
             PageLayout => {
                 "M12 6 C9 4 6 3.5 2 4 V18 Q7 17 12 20 Q17 17 22 18 V4 C18 3.5 15 4 12 6 V20"
             }

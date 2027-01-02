@@ -2844,3 +2844,373 @@ fn illustration_preview_uses_original_and_keeps_location() {
         assert_eq!(location(&a), saved);
     }
 }
+
+fn bookmark_window(t: &Temp, name: &str, bytes: Vec<u8>) -> App {
+    let mut a = App::new(t.0.join("history.json"), false);
+    a.resize(1050, 740, 1.);
+    let p = t.0.join(name);
+    if !p.exists() {
+        fs::write(&p, bytes).unwrap();
+    }
+    a.open(p, String::new(), || {});
+    wait(&mut a);
+    assert!(a.book.is_some(), "{}", a.notice);
+    a
+}
+
+#[test]
+fn pdf_bookmarks_keep_distinct_page_positions_even_after_history_clear() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "book.pdf", sample(9));
+    assert!(!t.0.join("bookmarks.json").exists());
+    a.act(Action::Jump(3));
+    a.change(|v| v.zoom_at(Zoom::Percent(235.), None));
+    a.change(|v| v.scroll(v.y + 360, 176));
+    let original = a.book.as_ref().unwrap().view.position();
+    assert!(original.in_page > 0. && original.center_x > 0.5);
+    a.act(Action::ToggleBookmark);
+    a.change(|v| v.scroll(v.y + 300, v.pan));
+    a.act(Action::ToggleBookmark);
+    let marks = &a.book.as_ref().unwrap().marks.items;
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].title, "第一章");
+    let id = marks[0].id;
+    a.act(Action::Sidebar);
+    a.act(Action::SidebarTab(true));
+    let before = a.area();
+    a.act(Action::RenameBookmark(id));
+    assert_eq!(a.panel, Panel::Rename(id));
+    assert_eq!(a.area(), before);
+    a.rename_bookmark("  ");
+    assert_eq!(a.panel, Panel::Rename(id));
+    a.rename_bookmark("  第二节 · 重要例题  ");
+    assert_eq!(a.panel, Panel::None);
+    a.act(Action::Rotate);
+    a.act(Action::FitPage);
+    a.act(Action::History);
+    a.act(Action::Clear);
+    a.act(Action::Confirm);
+    assert!(
+        History::read(&t.0.join("history.json"))
+            .unwrap()
+            .recent
+            .is_empty()
+    );
+    drop(a);
+    let mut a = bookmark_window(&t, "book.pdf", vec![]);
+    let marks = &a.book.as_ref().unwrap().marks.items;
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].title, "第二节 · 重要例题");
+    a.act(Action::OpenBookmark(id));
+    assert_eq!(a.book.as_ref().unwrap().view.position(), original);
+    a.act(Action::ToggleBookmark);
+    assert_eq!(a.book.as_ref().unwrap().marks.items.len(), 1);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 0);
+    a.act(Action::Forward);
+    assert_eq!(a.book.as_ref().unwrap().view.position(), original);
+}
+
+#[test]
+fn epub_bookmark_tracks_a_fragment_through_pending_reflow_and_reopen() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "reflow.epub", epub_fixture(true));
+    a.act(Action::Select(1));
+    let target = a.book.as_ref().unwrap().location();
+    let old_page = a.book.as_ref().unwrap().view.current();
+    a.act(Action::ToggleBookmark);
+    let mark = &a.book.as_ref().unwrap().marks.items[0];
+    assert_eq!(mark.title, "码头");
+    let id = mark.id;
+    a.act(Action::End);
+    let end = a.book.as_ref().unwrap().location();
+    a.act(Action::Sidebar);
+    a.act(Action::SidebarTab(true));
+    a.act(Action::Plus);
+    a.act(Action::Pair(true));
+    a.act(Action::OpenBookmark(id));
+    wait(&mut a);
+    let b = a.book.as_ref().unwrap();
+    assert_eq!(target, b.location());
+    assert_eq!(b.mark_page(&b.marks.items[0]), Some(b.view.current()));
+    assert_ne!(b.view.current(), old_page);
+    a.act(Action::Back);
+    assert_eq!(end, a.book.as_ref().unwrap().location());
+    a.act(Action::Forward);
+    a.act(Action::Original(false));
+    a.resize(575, 470, 1.);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().location(), target);
+    a.act(Action::Jump(0));
+    a.act(Action::History);
+    a.open(t.0.join("reflow.epub"), String::new(), || {});
+    wait(&mut a);
+    a.act(Action::OpenBookmark(id));
+    assert_eq!(a.book.as_ref().unwrap().location(), target);
+    a.act(Action::ToggleBookmark);
+    assert!(a.book.as_ref().unwrap().marks.items.is_empty());
+}
+
+#[test]
+fn jump_trail_ignores_scrolling_coalesces_drags_and_branches() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "jumps.pdf", sample(18));
+    a.act(Action::Next);
+    a.change(|v| v.scroll(v.y + 37, v.pan));
+    let start = a.book.as_ref().unwrap().location();
+    a.act(Action::Jump(6));
+    a.act(Action::Jump(6));
+    a.act(Action::Select(0));
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 1);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 6);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().location(), start);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().location(), start);
+    a.act(Action::Forward);
+    let mid = a.book.as_ref().unwrap().location();
+    a.book.as_mut().unwrap().begin_seek();
+    for step in 50..85 {
+        a.change(|v| v.seek(step as f64 / 100.));
+    }
+    a.book.as_mut().unwrap().finish_seek();
+    let dest = a.book.as_ref().unwrap().location();
+    a.act(Action::Forward);
+    assert_eq!(a.book.as_ref().unwrap().location(), dest);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().location(), mid);
+    a.act(Action::End);
+    a.act(Action::Forward);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 17);
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().location(), mid);
+    a.act(Action::History);
+    a.open(t.0.join("jumps.pdf"), String::new(), || {});
+    wait(&mut a);
+    let here = a.book.as_ref().unwrap().location();
+    a.act(Action::Back);
+    assert_eq!(a.book.as_ref().unwrap().location(), here);
+}
+
+#[test]
+fn search_hit_adds_a_return_location_and_a_miss_does_not() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "search.pdf", sample(11));
+    a.act(Action::Find);
+    a.search("Paper 00008".into(), false);
+    wait(&mut a);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 7);
+    a.search("no such text".into(), false);
+    wait(&mut a);
+    a.act(Action::Back);
+    assert_eq!(a.panel, Panel::None);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 0);
+    a.act(Action::Forward);
+    assert_eq!(a.book.as_ref().unwrap().view.current(), 7);
+}
+
+#[test]
+fn bookmark_changes_merge_across_windows_and_never_revive_removed_ids() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "same.pdf", sample(8));
+    let mut b = bookmark_window(&t, "same.pdf", vec![]);
+    let mut c = bookmark_window(&t, "another.pdf", sample(5));
+    a.act(Action::Jump(4));
+    a.act(Action::ToggleBookmark);
+    let id = a.book.as_ref().unwrap().marks.items[0].id;
+    b.act(Action::Jump(2));
+    b.act(Action::ToggleBookmark);
+    c.act(Action::Jump(2));
+    c.act(Action::ToggleBookmark);
+    assert_eq!(b.book.as_ref().unwrap().marks.items.len(), 2);
+    a.book
+        .as_mut()
+        .unwrap()
+        .marks
+        .rename(id, "一号窗口")
+        .unwrap();
+    b.book.as_mut().unwrap().marks.remove(id).unwrap();
+    assert!(
+        a.book
+            .as_mut()
+            .unwrap()
+            .marks
+            .rename(id, "过期修改")
+            .is_err()
+    );
+    c.refresh_bookmarks();
+    assert_eq!(c.book.as_ref().unwrap().marks.items.len(), 1);
+    a.refresh_bookmarks();
+    let book = a.book.as_ref().unwrap();
+    assert_eq!(book.marks.items.len(), 1);
+    assert_eq!(book.mark_page(&book.marks.items[0]), Some(2));
+    assert!(book.marks.get(id).is_none());
+    let id = book.marks.items[0].id;
+    a.act(Action::DeleteBookmark(id));
+    b.refresh_bookmarks();
+    assert!(b.book.as_ref().unwrap().marks.items.is_empty());
+    c.refresh_bookmarks();
+    assert_eq!(c.book.as_ref().unwrap().marks.items.len(), 1);
+}
+
+#[test]
+fn corrupt_bookmarks_never_overwritten_or_reported_as_saved() {
+    let t = Temp::new();
+    let path = t.0.join("bookmarks.json");
+    fs::write(&path, b"{incomplete").unwrap();
+    let mut a = bookmark_window(&t, "bad.pdf", sample(2));
+    a.act(Action::ToggleBookmark);
+    assert!(a.notice.contains("bookmarks.json"));
+    assert_eq!(fs::read(&path).unwrap(), b"{incomplete");
+    assert!(a.book.as_ref().unwrap().marks.items.is_empty());
+}
+
+#[test]
+fn missing_chapter_uses_document_text_without_overwriting_manual_names() {
+    let t = Temp::new();
+    for (file, bytes, text) in [
+        ("title.pdf", sample(4), "Paper 00001"),
+        (
+            "title.epub",
+            typography_fixture("<p>海<ruby>辺<rt>べ</rt></ruby>の手紙</p>", "<p>End</p>"),
+            "海辺の手紙",
+        ),
+    ] {
+        let mut a = bookmark_window(&t, file, bytes);
+        a.book.as_mut().unwrap().toc.clear();
+        a.act(Action::ToggleBookmark);
+        let start = Instant::now();
+        loop {
+            a.poll();
+            if a.book.as_ref().unwrap().marks.items[0].title == text {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "title was {}",
+                a.book.as_ref().unwrap().marks.items[0].title
+            );
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        a.act(Action::Next);
+        a.act(Action::ToggleBookmark);
+        let marks = &mut a.book.as_mut().unwrap().marks;
+        let id = marks.items.last().unwrap().id;
+        marks.rename(id, "手动命名").unwrap();
+        marks.fill_title(id, "延迟返回的标题").unwrap();
+        wait(&mut a);
+        assert_eq!(
+            a.book.as_ref().unwrap().marks.get(id).unwrap().title,
+            "手动命名"
+        );
+    }
+}
+
+#[test]
+fn bookmark_sidebar_tabs_hit_targets_and_high_dpi_small_window() {
+    let t = Temp::new();
+    let mut a = bookmark_window(&t, "sidebar.pdf", sample(14));
+    a.act(Action::Sidebar);
+    let render = |a: &App| crate::ui::render(a, &mut vec![0; (a.w * a.h * 4) as usize]);
+    let check = |layout: &crate::draw::Layout, action: Action| {
+        let r = layout.rect(action);
+        assert!(r.w > 0 && r.h > 0, "missing {action:?}");
+        assert_eq!(layout.at(r.x + r.w / 2, r.y + r.h / 2), action);
+    };
+    let toc = render(&a);
+    check(&toc, Action::SidebarTab(true));
+    a.act(Action::SidebarTab(true));
+    let empty = render(&a);
+    assert!(empty.labels.iter().any(|l| l.text == "还没有书签"));
+    check(&empty, Action::ToggleBookmark);
+    for i in 1..13 {
+        a.act(Action::Jump(i));
+        a.act(Action::ToggleBookmark);
+    }
+    for scale in [1., 1.25, 1.5, 2.] {
+        a.resize((524. * scale) as i32, (350. * scale) as i32, scale);
+        let b = a.book.as_ref().unwrap();
+        let id = b.marks.items.last().unwrap().id;
+        assert!(a.toc_max() > 0);
+        a.toc_y = a.toc_max();
+        let layout = render(&a);
+        for action in [
+            Action::OpenBookmark(id),
+            Action::RenameBookmark(id),
+            Action::DeleteBookmark(id),
+            Action::ToggleBookmark,
+            Action::SidebarTab(false),
+            Action::SidebarTab(true),
+            Action::TocTrack,
+        ] {
+            check(&layout, action);
+        }
+        assert!(
+            layout
+                .labels
+                .iter()
+                .all(|l| l.rect.x >= 0 && l.rect.right() <= a.w && l.rect.bottom() <= a.h)
+        );
+        a.act(Action::RenameBookmark(id));
+        let editing = render(&a);
+        check(&editing, Action::Submit);
+        check(&editing, Action::Cancel);
+        assert!(editing.edit.w > 0 && editing.edit.right() < editing.rect(Action::Submit).x);
+        assert!(editing.labels.iter().any(|l| l.text == "书签名称"));
+        a.act(Action::Cancel);
+        assert_eq!(a.panel, Panel::None);
+    }
+    a.act(Action::ToggleControls);
+    assert!(
+        render(&a)
+            .zones
+            .iter()
+            .all(|(_, act)| !matches!(act, Action::OpenBookmark(_)))
+    );
+    a.act(Action::ToggleControls);
+    assert!(a.show_marks);
+    a.act(Action::SidebarTab(false));
+    check(&render(&a), Action::Select(0));
+}
+
+#[test]
+fn pdf_bookmark_follows_the_focused_page_across_pairing_and_direction() {
+    let mut v = View::new(
+        vec![(540., 980.), (540., 1100.), (540., 810.), (540., 980.)],
+        bx(0, 0, 800, 600),
+        1.,
+        Position {
+            zoom: Zoom::Percent(210.),
+            ..Default::default()
+        },
+    );
+    v.go(2);
+    v.scroll(v.y + 873, 181);
+    let pos = v.page_position();
+    let relative = |v: &View| {
+        let r = v.rect(2);
+        (
+            (v.area.x + v.area.w / 2 - r.x) as f64 / r.w as f64,
+            (v.area.y + 14 - r.y) as f64 / r.h as f64,
+        )
+    };
+    let reference = relative(&v);
+    for rtl in [false, true] {
+        v.set_layout(ReadingLayout {
+            paired: true,
+            rtl,
+            ..Default::default()
+        });
+        v.go(0);
+        v.resume(pos);
+        assert_eq!(v.current(), 2);
+        let now = relative(&v);
+        assert!((now.0 - reference.0).abs() < 0.001 && (now.1 - reference.1).abs() < 0.001);
+        let ret = v.page_position();
+        v.set_layout(ReadingLayout::default());
+        v.go(1);
+        v.resume(ret);
+        assert_eq!(relative(&v), reference);
+    }
+}

@@ -498,7 +498,17 @@ impl Host {
             SetTimer(
                 self.hwnd,
                 FLASH,
-                if self.a.notice == COPIED { 1400 } else { 5200 },
+                if matches!(
+                    self.a.notice.as_str(),
+                    COPIED
+                        | crate::bookmarks::ADDED
+                        | crate::bookmarks::REMOVED
+                        | crate::bookmarks::RENAMED
+                ) {
+                    1400
+                } else {
+                    5200
+                },
                 None,
             );
         }
@@ -615,6 +625,13 @@ impl Host {
             flags |= ES_NUMBER as u32
         }
         let value = match self.edit_mode {
+            Panel::Rename(id) => self
+                .a
+                .book
+                .as_ref()
+                .and_then(|b| b.marks.get(id))
+                .map(|m| m.title.clone())
+                .unwrap_or_default(),
             Panel::Filter => self.a.query.clone(),
             Panel::Search => self
                 .a
@@ -650,7 +667,9 @@ impl Host {
         SendMessageW(
             self.edit,
             EM_SETLIMITTEXT,
-            if self.edit_mode == Panel::Page {
+            if matches!(self.edit_mode, Panel::Rename(_)) {
+                80
+            } else if self.edit_mode == Panel::Page {
                 8
             } else {
                 256
@@ -674,6 +693,7 @@ impl Host {
                 self.a.panel(Panel::None);
             }
             Panel::Search => self.a.search(text, back),
+            Panel::Rename(_) => self.a.rename_bookmark(&text),
             Panel::Page => {
                 let count = self.a.book.as_ref().map_or(0, |b| b.view.pages.len());
                 if let Ok(i) = text.trim().parse::<usize>()
@@ -865,6 +885,14 @@ impl Host {
         if let Some(action) =
             shortcuts::toggle(msg.message, key, msg.lParam, ctrl, shift, self.a.panel)
         {
+            if matches!(action, ToggleBookmark | Back | Forward)
+                && (self.a.book.is_none()
+                    || self.a.opening.is_some()
+                    || self.drag.is_some()
+                    || self.a.picture().is_some())
+            {
+                return false;
+            }
             if action != None {
                 self.execute(action);
             }
@@ -1028,11 +1056,7 @@ impl Host {
             VK_R if !ctrl => Rotate,
             VK_LEFT | VK_RIGHT => self.a.arrow(key == VK_RIGHT),
             VK_HOME => Jump(0),
-            VK_END => {
-                self.a.change(|v| v.seek(1.));
-                self.refresh(true);
-                return true;
-            }
+            VK_END => End,
             VK_PRIOR | VK_NEXT | VK_SPACE | VK_UP | VK_DOWN => {
                 let dir = if matches!(key, VK_PRIOR | VK_UP) || key == VK_SPACE && shift {
                     -1
@@ -1156,6 +1180,11 @@ impl Host {
         }
         if self.a.panel == Panel::Search && matches!(action, Action::Canvas | Action::Select(_)) {
             SetFocus(self.hwnd);
+        }
+        if matches!(action, Action::Progress | Action::Track | Action::Thumb)
+            && let Some(b) = &mut self.a.book
+        {
+            b.begin_seek();
         }
         self.drag = match action {
             Action::PictureArea => Some(Drag::Picture(x, y)),
@@ -1286,6 +1315,16 @@ impl Host {
                 }
                 return None;
             }
+            WM_ACTIVATE
+                if (w & 0xffff) != 0
+                    && self.a.book.is_some()
+                    && self.a.panel == Panel::None
+                    && self.a.picture().is_none() =>
+            {
+                self.a.refresh_bookmarks();
+                self.refresh(false);
+                return None;
+            }
             WM_ACTIVATE if (w & 0xffff) == 0 && self.a.panel == Panel::Layout => {
                 self.execute(Action::Cancel);
                 return None;
@@ -1405,6 +1444,9 @@ impl Host {
                     }
                     self.redraw();
                 }
+                if let Some(b) = &mut self.a.book {
+                    b.finish_seek();
+                }
                 let act = self.pressed;
                 let click =
                     self.drag.is_none() && act != Action::None && act == self.layout.at(x, y);
@@ -1416,6 +1458,9 @@ impl Host {
                 }
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(b) = &mut self.a.book {
+                    b.finish_seek();
+                }
                 KillTimer(hwnd, SELECT_SCROLL);
                 self.drag = None;
                 self.pressed = Action::None

@@ -149,6 +149,19 @@ impl PageText {
             .find(|&i| d.along(self.cells[i].1.center()) >= pos)
             .unwrap_or(line.chars.end)
     }
+    pub fn excerpt(&self) -> String {
+        self.lines
+            .iter()
+            .find_map(|line| {
+                let text: String = self.cells[line.chars.clone()]
+                    .iter()
+                    .take(100)
+                    .map(|(c, _)| *c)
+                    .collect();
+                (!text.trim().is_empty()).then_some(text)
+            })
+            .unwrap_or_default()
+    }
     fn slices(&self, range: Range<usize>) -> impl Iterator<Item = &[(char, Rect)]> {
         self.lines.iter().filter_map(move |line| {
             let start = range.start.max(line.chars.start);

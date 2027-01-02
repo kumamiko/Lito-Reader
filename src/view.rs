@@ -418,6 +418,58 @@ impl View {
     fn top(&self, i: usize) -> i64 {
         self.pages[i].y - i64::from(self.padding(self.row_size(i).1))
     }
+    // The normal history position is relative to the entire spread. A
+    // bookmark must also work if that spread is split or mirrored later.
+    fn spread_geometry(&self, i: usize) -> (f64, f64, f64) {
+        let (w, h) = self.row_size(i);
+        let p = self.pages[i];
+        let left = if (i != self.spread(i).start) != self.rtl() {
+            w - p.w
+        } else {
+            0
+        };
+        (
+            left as f64 / w as f64,
+            p.w as f64 / w as f64,
+            p.h as f64 / h as f64,
+        )
+    }
+    pub fn page_position(&self) -> Position {
+        let mut pos = self.position();
+        let i = pos.page - 1;
+        if self.spread(i).len() == 2 {
+            let (x, w, h) = self.spread_geometry(i);
+            pos.center_x = if self.row_size(i).0 <= self.area.w {
+                0.5
+            } else {
+                (pos.center_x - x) / w
+            };
+            pos.in_page /= h;
+        }
+        pos
+    }
+    pub fn resume(&mut self, mut pos: Position) {
+        // Bookmarks and return points retain zoom and orientation. Keep
+        // current single/spread preferences and the current window geometry.
+        if let Zoom::Percent(p) = pos.zoom {
+            pos.zoom = Zoom::Percent(p.clamp(10., 800.));
+        }
+        if self.zoom != pos.zoom || self.rot != pos.rotation % 4 {
+            self.zoom = pos.zoom;
+            self.rot = pos.rotation % 4;
+            self.rebuild();
+        }
+        let i = pos.page.saturating_sub(1).min(self.pages.len() - 1);
+        if self.spread(i).len() == 2 {
+            let (x, w, h) = self.spread_geometry(i);
+            pos.center_x = x + pos.center_x * w;
+            pos.in_page *= h;
+        }
+        if pos.in_page > 0. && !pos.at_end {
+            pos.anchored = true;
+        }
+        self.restore(pos);
+    }
     pub fn restore(&mut self, pos: Position) {
         let i = pos.page.saturating_sub(1).min(self.pages.len() - 1);
         let (w, h) = self.row_size(i);

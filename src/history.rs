@@ -196,10 +196,10 @@ impl Library {
 }
 
 #[cfg(windows)]
-struct Guard(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct Guard(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl Guard {
-    fn get(path: &Path) -> io::Result<Self> {
+    pub(crate) fn get(path: &Path) -> io::Result<Self> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         use windows_sys::Win32::{Foundation::*, System::Threading::*};
         let mut h = DefaultHasher::new();
@@ -241,8 +241,12 @@ pub fn atomic(path: &Path, data: &impl Serialize) -> io::Result<()> {
         .write(true)
         .open(&tmp)?;
     let write = (|| -> io::Result<()> {
-        serde_json::to_writer_pretty(&mut file, data)?;
-        file.write_all(b"\n")?;
+        {
+            let mut writer = io::BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, data)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)

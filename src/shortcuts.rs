@@ -1,7 +1,7 @@
 //! Local toggles handled before ordinary Enter or native text input.
 use crate::app::{Action, Panel};
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{VK_DIVIDE, VK_F11, VK_OEM_2, VK_RETURN},
+    Input::KeyboardAndMouse::{VK_B, VK_DIVIDE, VK_F11, VK_LEFT, VK_OEM_2, VK_RETURN, VK_RIGHT},
     WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN},
 };
 
@@ -19,6 +19,17 @@ pub fn toggle(
     panel: Panel,
 ) -> Option<Action> {
     let action = match (message, key, ctrl, shift) {
+        (WM_KEYDOWN, VK_B, false, false) if panel == Panel::None => Action::ToggleBookmark,
+        (WM_SYSKEYDOWN, VK_LEFT | VK_RIGHT, false, false)
+            if flags & ALT_CONTEXT != 0
+                && matches!(panel, Panel::None | Panel::Page | Panel::Search) =>
+        {
+            if key == VK_LEFT {
+                Action::Back
+            } else {
+                Action::Forward
+            }
+        }
         (WM_SYSKEYDOWN, VK_RETURN, false, false) if flags & ALT_CONTEXT != 0 => Action::Full,
         (WM_KEYDOWN, VK_F11, false, false) => Action::Full,
         (WM_KEYDOWN, VK_OEM_2 | VK_DIVIDE, true, false) => Action::Help,
@@ -94,4 +105,52 @@ mod tests {
             assert_eq!(press(Panel::Clear, 0), Some(Action::None));
         }
     }
+}
+
+#[test]
+fn bookmark_key_is_local_to_reading_and_alt_navigation_never_turns_pages() {
+    for (msg, key, flags, act) in [
+        (WM_KEYDOWN, VK_B, 0, Action::ToggleBookmark),
+        (WM_SYSKEYDOWN, VK_LEFT, ALT_CONTEXT, Action::Back),
+        (WM_SYSKEYDOWN, VK_RIGHT, ALT_CONTEXT, Action::Forward),
+    ] {
+        assert_eq!(
+            toggle(msg, key, flags, false, false, Panel::None),
+            Some(act)
+        );
+        assert_eq!(
+            toggle(msg, key, flags | WAS_DOWN, false, false, Panel::None),
+            Some(Action::None)
+        );
+        assert_eq!(toggle(msg, key, flags, true, false, Panel::None), None);
+        assert_eq!(toggle(msg, key, flags, false, true, Panel::None), None);
+        for p in [
+            Panel::Filter,
+            Panel::Password,
+            Panel::Rename(3),
+            Panel::Help,
+            Panel::Clear,
+        ] {
+            assert_eq!(toggle(msg, key, flags, false, false, p), None);
+        }
+    }
+    assert_eq!(
+        toggle(WM_KEYDOWN, VK_B, 0, false, false, Panel::Search),
+        None
+    );
+    assert_eq!(
+        toggle(WM_KEYDOWN, VK_LEFT, 0, false, false, Panel::None),
+        None
+    );
+    assert_eq!(
+        toggle(
+            WM_SYSKEYDOWN,
+            VK_LEFT,
+            ALT_CONTEXT,
+            false,
+            false,
+            Panel::Search
+        ),
+        Some(Action::Back)
+    );
 }

@@ -51,6 +51,7 @@ pub struct Info {
     pub toc: Vec<Chapter>,
 }
 pub enum Event {
+    BookmarkTitle(u64, String),
     Opened(Info),
     Failed(String),
     Password,
@@ -60,6 +61,7 @@ pub enum Event {
     Found(u64, Option<Hit>),
 }
 pub enum Task {
+    BookmarkTitle(u64, usize),
     Picture(u64, usize),
     Reflow(crate::epub::Spec),
     Draw { tiles: Vec<Tile>, defer: bool },
@@ -487,6 +489,16 @@ fn work(
             };
             for task in task.into_iter().chain(requests.try_iter()) {
                 match task {
+                    Task::BookmarkTitle(id, i) => {
+                        let text = catch_unwind(AssertUnwindSafe(|| {
+                            crate::find::page_text(&pdf.pages()[i], &settings, &text_cache)
+                                .excerpt()
+                        }))
+                        .unwrap_or_default();
+                        if !emit(Event::BookmarkTitle(id, text)) {
+                            break 'document;
+                        }
+                    }
                     Task::Reflow(_) | Task::Picture(..) => (),
                     Task::Draw { tiles, defer } => {
                         deferred = defer && !tiles.is_empty();
