@@ -124,7 +124,7 @@ fn enlarged_pdf_image_blends_edges_even_without_interpolate() {
     let b = a.book.as_ref().unwrap();
     let (t, img) = b.cache.front().unwrap();
     assert_eq!((t.w, t.h), (160, 160));
-    let row = &img.as_ref().unwrap().data_as_u8_slice()[80 * 160 * 4..81 * 160 * 4];
+    let row = &img.as_ref().unwrap().pixels()[80 * 160 * 4..81 * 160 * 4];
     let luma: Vec<_> = row.chunks_exact(4).map(|p| p[0]).collect();
     assert_eq!((luma[10], luma[150]), (0, 255));
     assert!(
@@ -142,9 +142,9 @@ fn zoom_preview_interpolates_and_clips_to_viewport() {
     let mut a = App::new(d.0.join("history.json"), false);
     a.resize(20, 10, 1.);
     let mut buf = vec![17; 20 * 10 * 4];
-    let mut image = hayro::vello_cpu::Pixmap::new(2, 1);
+    let mut image = crate::raster::Raster::new(2, 1);
     image
-        .data_as_u8_slice_mut()
+        .pixels_mut()
         .copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255]);
     let mut p = crate::draw::PaintUi::new(&a, &mut buf);
     p.preview(bx(-2, 0, 20, 10), bx(2, 2, 14, 6), &image);
@@ -367,14 +367,7 @@ fn rendered_history_roundtrip() {
     let b = a.book.as_ref().unwrap();
     assert_eq!(b.toc[0].title, "第一章");
     assert_eq!(b.toc[0].page, 1);
-    let pixels = b
-        .cache
-        .front()
-        .unwrap()
-        .1
-        .as_ref()
-        .unwrap()
-        .data_as_u8_slice();
+    let pixels = b.cache.front().unwrap().1.as_ref().unwrap().pixels();
     assert!(
         pixels
             .chunks_exact(4)
@@ -819,14 +812,7 @@ fn epub2_and_3_toc_spine_images_and_search() {
         a.act(Action::Jump(last - 1));
         wait(&mut a);
         let b = a.book.as_ref().unwrap();
-        let pixels = b
-            .cache
-            .front()
-            .unwrap()
-            .1
-            .as_ref()
-            .unwrap()
-            .data_as_u8_slice();
+        let pixels = b.cache.front().unwrap().1.as_ref().unwrap().pixels();
         assert!(pixels.chunks_exact(4).any(|p| p == [26, 126, 244, 255]));
         a.search("SeaBREEZE".into(), false);
         wait(&mut a);
@@ -888,16 +874,7 @@ fn epub_reflow_anchor_font_and_config_roundtrip() {
     assert!(b.view.pages.len() > pages);
     assert!(b.view.current() > 3);
     assert_eq!(b.record().epub_offset, Some(start));
-    assert!(
-        b.cache
-            .front()
-            .unwrap()
-            .1
-            .as_ref()
-            .unwrap()
-            .data_as_u8_slice()[0]
-            < 70
-    );
+    assert!(b.cache.front().unwrap().1.as_ref().unwrap().pixels()[0] < 70);
     a.act(Action::History);
     c.epub_font = a.epub_font.clone();
     c.save_on_exit(&cfg, &Config::default()).unwrap();
@@ -2206,7 +2183,7 @@ fn tiled_zoom_preview_has_no_white_seams_before_the_worker_returns() {
     use crate::motion::Motion;
     let t = Temp::new();
     let mut a = App::new(t.0.join("history.json"), false);
-    a.resize(2880, 1600, 1.);
+    a.resize(2880, 1920, 1.);
     let file = t.0.join("solid.pdf");
     let data = "0.1 0.4 0.3 rg 0 0 540 740 re f";
     fs::write(&file,make_pdf(&[
@@ -2222,7 +2199,7 @@ fn tiled_zoom_preview_has_no_white_seams_before_the_worker_returns() {
     assert!(b.used > CACHE); // The visible tiles alone exceed the normal budget.
     let now = Instant::now();
     let zoom = Motion::zoom(&b.view, None, 1.12, Some((1439, 754)), now).unwrap();
-    let mut buf = vec![0; 2880 * 1600 * 4];
+    let mut buf = vec![0; 2880 * 1920 * 4];
     for ms in [0, 64, 110] {
         zoom.step(&mut a, now + Duration::from_millis(ms));
         assert!(!a.first_frame_ready());
@@ -2401,7 +2378,7 @@ fn publisher_applies_page_paper_images_alignment_and_visible_text() {
         .1
         .as_ref()
         .unwrap()
-        .data_as_u8_slice();
+        .pixels();
     assert_eq!(pixels[..4], [244, 249, 254, 255]);
     assert!(pixels.chunks_exact(4).any(|p| p == [250, 249, 237, 255]));
     let n = pixels
@@ -2438,7 +2415,7 @@ fn publisher_applies_page_paper_images_alignment_and_visible_text() {
         .1
         .as_ref()
         .unwrap()
-        .data_as_u8_slice();
+        .pixels();
     assert_eq!(pixels[..4], [39, 36, 32, 255]);
     assert!(pixels.chunks_exact(4).any(|p| p == [26, 126, 244, 255]));
     a.act(Action::Original(false));
@@ -3373,5 +3350,85 @@ fn pdf_bookmark_follows_the_focused_page_across_pairing_and_direction() {
         v.go(1);
         v.resume(ret);
         assert_eq!(relative(&v), reference);
+    }
+}
+
+#[test]
+fn closing_an_old_window_does_not_revive_removed_history() {
+    let t = Temp::new();
+    let file = t.0.join("history.json");
+    let mut reader = bookmark_window(&t, "open.pdf", sample(9));
+    reader.save();
+    let mut stale = bookmark_window(&t, "open.pdf", vec![]);
+    stale.act(Action::Jump(3));
+    let mut home = App::new(file.clone(), false);
+    home.act(Action::Remove(0));
+    assert!(History::read(&file).unwrap().recent.is_empty());
+    stale.act(Action::History);
+    reader.act(Action::History);
+    assert!(History::read(&file).unwrap().recent.is_empty());
+    let mut fresh = bookmark_window(&t, "open.pdf", vec![]);
+    fresh.save();
+    assert_eq!(History::read(&file).unwrap().recent.len(), 1);
+}
+
+#[test]
+fn exit_retries_only_failed_portable_files() {
+    let t = Temp::new();
+    let file = t.0.join("history.json");
+    let config = t.0.join("config.json");
+    let mut reader = bookmark_window(&t, "exit.pdf", sample(9));
+    reader.act(Action::Jump(4));
+    reader.act(Action::Theme);
+    let mut cfg = Config::default();
+    let mut saved = cfg.clone();
+    fs::write(&config, b"unrelated").unwrap();
+    fs::write(&file, b"{").unwrap();
+    let error = reader.save_on_exit(&mut cfg, &mut saved, &config).unwrap();
+    assert!(error.contains("config.json") && error.contains("history.json"));
+    assert_eq!(fs::read(&config).unwrap(), b"unrelated");
+    assert_eq!(fs::read(&file).unwrap(), b"{");
+    fs::remove_file(&file).unwrap();
+    let error = reader.save_on_exit(&mut cfg, &mut saved, &config).unwrap();
+    assert!(error.contains("config.json") && !error.contains("history.json"));
+    let stamp = stamp_for_write_check(&file);
+    fs::remove_file(&config).unwrap();
+    assert!(reader.save_on_exit(&mut cfg, &mut saved, &config).is_none());
+    assert_eq!(History::read(&file).unwrap().recent[0].position.page, 5);
+    assert!(Config::read(&config).dark);
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), stamp);
+    let stamp = stamp_for_write_check(&config);
+    reader.act(Action::Next);
+    let backup = t.0.join("backup");
+    fs::rename(&file, &backup).unwrap();
+    fs::write(&file, b"{").unwrap();
+    let error = reader.save_on_exit(&mut cfg, &mut saved, &config).unwrap();
+    assert!(error.contains("history.json") && !error.contains("config.json"));
+    fs::remove_file(&file).unwrap();
+    fs::rename(backup, &file).unwrap();
+    assert!(reader.save_on_exit(&mut cfg, &mut saved, &config).is_none());
+    assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(), stamp);
+    assert_eq!(History::read(&file).unwrap().recent[0].position.page, 6);
+}
+
+#[test]
+fn full_hd_tiles_fit_two_strips_and_4k_has_room_for_an_initial_scroll() {
+    for (w, h) in [(1920, 1080), (3840, 2160)] {
+        let mut view = View::new(
+            vec![(510., 720.); 12],
+            bx(0, 36, w, h - 65),
+            1.,
+            Position::default(),
+        );
+        let tiles = view.tiles();
+        let bytes: usize = tiles.iter().map(|k| k.bytes()).sum();
+        if w == 1920 {
+            assert_eq!(tiles.len(), 2);
+            assert!(bytes <= 10 * 1024 * 1024);
+        } else {
+            assert!(bytes <= 38 * 1024 * 1024);
+            view.scroll(440, 0);
+            assert!(view.tiles().iter().all(|tile| tiles.contains(tile)));
+        }
     }
 }

@@ -351,16 +351,12 @@ impl Host {
             }
         }
     }
-    unsafe fn save_on_exit(&mut self) {
-        self.a.save();
+    unsafe fn save_on_exit(&mut self) -> Option<&'static str> {
+        self.dismiss_tip();
+        self.stop_motion();
         self.remember();
-        self.cfg.dark = self.a.dark;
-        self.cfg.epub_font = self.a.epub_font.clone();
-        if self.cfg.save_on_exit(&self.cfg_path, &self.saved).is_ok() {
-            self.saved = self.cfg.clone();
-        } else {
-            self.a.notice = "窗口配置未保存，请检查 config.json 和目录写入权限。".into();
-        }
+        self.a
+            .save_on_exit(&mut self.cfg, &mut self.saved, &self.cfg_path)
     }
     unsafe fn theme(&mut self) {
         let v = self.a.dark as u32;
@@ -1279,13 +1275,12 @@ impl Host {
                 | WM_KILLFOCUS
                 | WM_ACTIVATE
                 | WM_ENTERSIZEMOVE
-                | WM_CLOSE
         ) {
             self.dismiss_tip();
         }
         if matches!(
             msg,
-            WM_KILLFOCUS | WM_ENTERSIZEMOVE | WM_CLOSE | WM_CANCELMODE | WM_QUERYENDSESSION
+            WM_KILLFOCUS | WM_ENTERSIZEMOVE | WM_CANCELMODE | WM_QUERYENDSESSION
         ) {
             self.stop_motion();
         }
@@ -1334,12 +1329,9 @@ impl Host {
             }
             WM_QUERYENDSESSION => return Some(1),
             WM_ENDSESSION if w != 0 => {
-                self.save_on_exit();
+                // Never hold up Windows shutdown with a dialog.
+                let _ = self.save_on_exit();
                 return Some(0);
-            }
-            WM_CLOSE => {
-                self.save_on_exit();
-                return None;
             }
             WM_DROPFILES => {
                 let h = w as HDROP;
@@ -1514,8 +1506,79 @@ thread_local! {static HOST:RefCell<Option<Host>>=const{RefCell::new(None)};}
 fn with_host<T>(f: impl FnOnce(&mut Host) -> T) -> Option<T> {
     HOST.with(|h| h.try_borrow_mut().ok()?.as_mut().map(f))
 }
+unsafe fn close_warning(hwnd: HWND, reason: &str) -> i32 {
+    use windows_sys::Win32::UI::Controls::*;
+    let title = wide(TITLE);
+    let message = wide(reason);
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDRETRY,
+            pszButtonText: w!("重试保存并关闭"),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: w!("返回阅读器"),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDIGNORE,
+            pszButtonText: w!("放弃未保存的更改并关闭"),
+        },
+    ];
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: message.as_ptr(),
+        pszContent: w!("请检查程序目录的写入权限、磁盘空间和文件内容。已有文件已保留。"),
+        dwFlags: TDF_USE_COMMAND_LINKS
+            | TDF_ALLOW_DIALOG_CANCELLATION
+            | TDF_POSITION_RELATIVE_TO_WINDOW,
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDRETRY,
+        ..zeroed()
+    };
+    let mut choice = IDCANCEL;
+    if TaskDialogIndirect(&dialog, &mut choice, null_mut(), null_mut()) < 0 {
+        let detail = wide(&format!(
+            "{reason}。\n是否重试保存？选择“否”将放弃未保存的更改并关闭，选择“取消”返回阅读器。"
+        ));
+        return match MessageBoxW(
+            hwnd,
+            detail.as_ptr(),
+            title.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONWARNING,
+        ) {
+            IDYES => IDRETRY,
+            IDNO => IDIGNORE,
+            _ => IDCANCEL,
+        };
+    }
+    choice
+}
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_CLOSE => {
+            // Release the mutable Host borrow before the dialog pumps messages.
+            loop {
+                let Some(error) = with_host(|h| h.save_on_exit()) else {
+                    return 0;
+                };
+                let Some(reason) = error else { break };
+                match close_warning(hwnd, reason) {
+                    IDRETRY => continue,
+                    IDIGNORE => break,
+                    _ => {
+                        with_host(|h| h.redraw());
+                        return 0;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_DESTROY => {
             KillTimer(hwnd, CHECKPOINT);
             PostQuitMessage(0);

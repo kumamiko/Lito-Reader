@@ -704,7 +704,7 @@ fn pages(p: &mut PaintUi, b: &Document) {
         }
         if let Some((_, cached)) = b.cache.iter().find(|e| e.0 == *k) {
             if let Some(img) = cached {
-                let src = img.data_as_u8_slice();
+                let src = img.pixels();
                 let buf = p.pix.data_mut();
                 let len = clip.w as usize * 4;
                 let mut si = ((clip.y - dest.y) * k.w + clip.x - dest.x) as usize * 4;

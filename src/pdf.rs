@@ -2,6 +2,7 @@
 //! No document work runs on the UI thread, even for search or outlines.
 use crate::{
     find::{Hit, Lookup},
+    raster::Raster,
     selection::PageText,
     view::Tile,
 };
@@ -18,8 +19,7 @@ use hayro::{
     },
     kurbo::Affine,
     vello_cpu::{
-        Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
-        color::palette::css::WHITE,
+        RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
     },
 };
 use std::{
@@ -55,7 +55,7 @@ pub enum Event {
     Opened(Info),
     Failed(String),
     Password,
-    Image(Tile, Option<Pixmap>),
+    Image(Tile, Option<Raster>),
     Picture(u64, Option<tiny_skia::Pixmap>),
     Text(usize, PageText),
     Found(u64, Option<Hit>),
@@ -335,7 +335,7 @@ fn render<'a>(
     t: Tile,
     settings: &InterpreterSettings,
     cache: &RenderCache<'a>,
-) -> Pixmap {
+) -> Raster {
     let page = &pdf.pages()[t.page];
     let (w, h) = page.render_dimensions();
     let (w, h) = (w as f64, h as f64);
@@ -359,9 +359,9 @@ fn render<'a>(
         transform,
     );
     ctx.flush();
-    let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+    let mut pixmap = Raster::new(ctx.width(), ctx.height());
     ctx.render_with(
-        &mut pixmap,
+        pixmap.target(),
         &mut Resources::default(),
         RasterizerSettings {
             target_init: TargetInit::Clear(WHITE),
@@ -369,7 +369,7 @@ fn render<'a>(
         },
     );
     // Swizzle once, in place. GDI accepts top-down BGRA.
-    for p in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
+    for p in pixmap.pixels_mut().chunks_exact_mut(4) {
         p.swap(0, 2)
     }
     pixmap
@@ -485,7 +485,13 @@ fn work(
                     Err(_) => break 'document,
                 }
             } else {
-                None
+                // try_iter alone hides disconnection. A search with no hit
+                // would otherwise keep the old book mapped until its last page.
+                match requests.try_recv() {
+                    Ok(t) => Some(t),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => break 'document,
+                }
             };
             for task in task.into_iter().chain(requests.try_iter()) {
                 match task {
@@ -572,4 +578,53 @@ fn work(
             .map_err(|_| Event::Failed("重新载入文档失败。".into()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn disconnected_readers_abandon_background_search_on_both_formats() {
+    use crate::{
+        epub,
+        tests::{Temp, epub_fixture, sample},
+        view::bx,
+    };
+    let t = Temp::new();
+    for (name, data) in [
+        ("search.pdf", sample(12)),
+        ("search.epub", epub_fixture(true)),
+    ] {
+        let path = t.0.join(name);
+        std::fs::write(&path, data).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Task::Find(Some(Lookup {
+            id: 1,
+            query: "absent-451".into(),
+            from: 0,
+            prev: false,
+            after: None,
+            step: 0,
+        })))
+        .unwrap();
+        drop(tx);
+        let emit = |event| {
+            let Event::Opened(info) = event else {
+                panic!("a closed book finished a stale search")
+            };
+            assert!(info.dims.len() > 1);
+            true
+        };
+        let result = if epub::is_epub(&path) {
+            let spec = epub::Spec::new(
+                bx(0, 0, 700, 500),
+                1.,
+                &Default::default(),
+                false,
+                Default::default(),
+            );
+            epub::work(path, spec, rx, &emit)
+        } else {
+            work(path, String::new(), rx, &emit)
+        };
+        assert!(result.is_ok());
+    }
 }

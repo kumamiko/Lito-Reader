@@ -1,3 +1,4 @@
+use crate::raster::Raster;
 use crate::{
     epub::{self, ReaderFont, Spec},
     find::{Hit, Lookup},
@@ -6,7 +7,6 @@ use crate::{
     selection::Selection,
     view::*,
 };
-use hayro::vello_cpu::Pixmap;
 use std::{collections::VecDeque, path::PathBuf};
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -118,7 +118,7 @@ pub struct Book {
     pub(crate) selected_chapter: Option<usize>,
     pub tiles: Vec<Tile>,
     ahead: Vec<Tile>,
-    pub cache: VecDeque<(Tile, Option<Pixmap>)>,
+    pub cache: VecDeque<(Tile, Option<Raster>)>,
     pub used: usize,
     pub hit: Option<Hit>,
     pub needle: String,
@@ -253,7 +253,7 @@ impl Book {
         }
         let _ = self.worker.tx.send(Task::Draw { tiles: want, defer });
     }
-    fn image(&mut self, t: Tile, pic: Option<Pixmap>) -> bool {
+    fn image(&mut self, t: Tile, pic: Option<Raster>) -> bool {
         let visible = self.tiles.contains(&t);
         if (!visible && !self.ahead.contains(&t)) || self.cache.iter().any(|v| v.0 == t) {
             return false;
@@ -676,6 +676,28 @@ impl App {
             }
         }
         self.write_error = self.lib.flush().is_err();
+    }
+    pub fn save_on_exit(
+        &mut self,
+        cfg: &mut Config,
+        saved: &mut Config,
+        path: &std::path::Path,
+    ) -> Option<&'static str> {
+        // Always try both files. Retrying a partial failure must not repeat
+        // the successful write or overwrite another window's newer settings.
+        self.save();
+        cfg.dark = self.dark;
+        cfg.epub_font = self.epub_font.clone();
+        let config_error = cfg.save_on_exit(path, saved).is_err();
+        if !config_error {
+            *saved = cfg.clone();
+        }
+        match (self.write_error, config_error) {
+            (false, false) => None,
+            (true, false) => Some("阅读历史未保存（history.json）"),
+            (false, true) => Some("窗口和阅读设置未保存（config.json）"),
+            (true, true) => Some("阅读历史和设置未保存（history.json、config.json）"),
+        }
     }
     pub fn open(&mut self, path: PathBuf, password: String, wake: impl Fn() + Send + 'static) {
         if let Some(b) = &mut self.book {

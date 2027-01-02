@@ -4,19 +4,17 @@ use crate::{
     history::{Position, ReadingLayout, Zoom},
     pdf::{Chapter, Event, Info, Task},
     publication::Publication,
+    raster::Raster,
     selection::{Direction, PageText},
     typeface::{Face, Font},
     view::{Box2, Tile, bx},
 };
-use hayro::{
-    kurbo::{Affine, Rect},
-    vello_cpu::Pixmap,
-};
+use hayro::kurbo::{Affine, Rect};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::Duration,
 };
 
@@ -422,10 +420,10 @@ impl<'a> Layout<'a> {
         book: &Publication,
         t: Tile,
         cached: &mut Option<(usize, tiny_skia::Pixmap)>,
-    ) -> Option<Pixmap> {
+    ) -> Option<Raster> {
         let page = self.pages.get(t.page)?;
-        let mut pic = Pixmap::new(t.w as u16, t.h as u16);
-        let pixels = pic.data_as_u8_slice_mut();
+        let mut pic = Raster::new(t.w as u16, t.h as u16);
+        let pixels = pic.pixels_mut();
         let paper = if self.spec.dark {
             [39, 36, 32, 255]
         } else {
@@ -602,7 +600,12 @@ pub fn work(
                 Err(_) => break,
             }
         } else {
-            None
+            // Stop searches, including misses, as soon as the book is closed.
+            match rx.try_recv() {
+                Ok(t) => Some(t),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => break,
+            }
         };
         for task in first.into_iter().chain(rx.try_iter()) {
             match task {
@@ -787,7 +790,7 @@ mod typography_tests {
         let pix = layout.paint(&publication, tile, &mut None).unwrap();
         let pixel = |x: i32, y: i32| {
             let i = ((line.y + y) * tile.w + line.x + x) as usize * 4;
-            &pix.data_as_u8_slice()[i..i + 4]
+            &pix.pixels()[i..i + 4]
         };
         assert_eq!(pixel(5, 8), [83, 120, 6, 255]);
         assert_ne!(pixel(13, 8), [83, 120, 6, 255]);

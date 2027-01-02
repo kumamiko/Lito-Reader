@@ -106,6 +106,17 @@ pub struct PaintUi<'a> {
     pub layout: Layout,
     pub pix: PixmapMut<'a>,
 }
+struct Icon {
+    path: &'static str,
+    color: u32,
+    size: i32,
+    image: tiny_skia::Pixmap,
+}
+thread_local! {
+    // Reuse the antialiased glyphs while scrolling. Include physical size
+    // and ink so DPI and theme changes never stretch or recolor an old icon.
+    static ICONS: std::cell::RefCell<Vec<Icon>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 fn color(c: u32, alpha: u8) -> Color {
     Color::from_rgba8(c as u8, (c >> 8) as u8, (c >> 16) as u8, alpha)
 }
@@ -151,7 +162,7 @@ impl<'a> PaintUi<'a> {
     }
     // Sample the cached page directly into the visible rectangle while the
     // worker rasterizes the new zoom. Both buffers are opaque BGRA.
-    pub fn preview(&mut self, page: Box2, viewport: Box2, image: &hayro::vello_cpu::Pixmap) {
+    pub fn preview(&mut self, page: Box2, viewport: Box2, image: &crate::raster::Raster) {
         let viewport = viewport.intersect(bx(0, 0, self.a.w, self.a.h));
         crate::preview::blit(
             self.pix.data_mut(),
@@ -236,6 +247,9 @@ impl<'a> PaintUi<'a> {
         }
     }
     pub fn vector(&mut self, svg: &str, r: Box2, unit: f32, c: u32, stroke: f32) {
+        Self::paint_vector(&mut self.pix, svg, r, unit, c, stroke);
+    }
+    fn paint_vector(pix: &mut PixmapMut<'_>, svg: &str, r: Box2, unit: f32, c: u32, stroke: f32) {
         let Ok(v) = BezPath::from_svg(svg) else {
             return;
         };
@@ -261,7 +275,7 @@ impl<'a> PaintUi<'a> {
             r.y as f32,
         );
         if stroke > 0. {
-            self.pix.stroke_path(
+            pix.stroke_path(
                 &p,
                 &ink(c, 255),
                 &Stroke {
@@ -274,8 +288,7 @@ impl<'a> PaintUi<'a> {
                 None,
             )
         } else {
-            self.pix
-                .fill_path(&p, &ink(c, 255), FillRule::Winding, t, None)
+            pix.fill_path(&p, &ink(c, 255), FillRule::Winding, t, None)
         }
     }
     pub fn logo(&mut self, r: Box2) {
@@ -384,7 +397,41 @@ impl<'a> PaintUi<'a> {
             Backward => "M4 12 H20 M10 6 L4 12 L10 18",
             _ => "M6 6 L18 18 M6 18 L18 6",
         };
-        self.vector(path, r, 24., c, 1.85)
+        if !(1..=48).contains(&s) {
+            self.vector(path, r, 24., c, 1.85);
+            return;
+        }
+        ICONS.with_borrow_mut(|cache| {
+            let icon = match cache
+                .iter()
+                .position(|v| v.size == s && v.color == c && v.path == path)
+            {
+                Some(i) => &cache[i],
+                Option::None => {
+                    if cache.len() >= 40 {
+                        cache.remove(0);
+                    }
+                    let side = (s + 2) as u32;
+                    let mut image = tiny_skia::Pixmap::new(side, side).unwrap();
+                    Self::paint_vector(&mut image.as_mut(), path, bx(1, 1, s, s), 24., c, 1.85);
+                    cache.push(Icon {
+                        path,
+                        color: c,
+                        size: s,
+                        image,
+                    });
+                    cache.last().unwrap()
+                }
+            };
+            self.pix.draw_pixmap(
+                r.x - 1,
+                r.y - 1,
+                icon.image.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                Transform::identity(),
+                Option::None,
+            );
+        });
     }
     pub fn button(&mut self, r: Box2, act: Action, on: bool) {
         let c = self.palette;
@@ -442,4 +489,29 @@ impl<'a> PaintUi<'a> {
         );
         self.zone(r, act)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn icons_remain_sharp_across_theme_and_dpi_changes_with_bounded_storage() {
+    let dir = crate::tests::Temp::new();
+    let mut app = App::new(dir.0.join("history.json"), false);
+    let mut paint = |scale, dark| {
+        app.resize(128, 128, scale);
+        app.dark = dark;
+        let mut pixels = vec![0; 128 * 128 * 4];
+        let mut p = PaintUi::new(&app, &mut pixels);
+        p.icon(bx(0, 0, 128, 128), Action::Theme, p.palette.fg, 16);
+        assert!(pixels.chunks_exact(4).any(|c| c[3] > 0 && c[3] < 255));
+        pixels
+    };
+    let light = paint(1., false);
+    assert_ne!(light, paint(1., true));
+    assert_ne!(light, paint(2., false));
+    for size in 10..=48 {
+        paint(size as f64 / 16., false);
+        paint(size as f64 / 16., true);
+    }
+    assert_eq!(light, paint(1., false));
+    ICONS.with_borrow(|cache| assert!(cache.len() <= 40));
 }

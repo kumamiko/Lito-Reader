@@ -16,6 +16,7 @@ mod pdf;
 mod picture;
 mod preview;
 mod publication;
+mod raster;
 mod selection;
 #[cfg(any(windows, test))]
 mod shortcuts;

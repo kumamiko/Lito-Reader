@@ -167,17 +167,67 @@ impl History {
             Err(e) => Err(e),
         }
     }
+
+    // The staging name is tied to the exact file we merged. An interrupted
+    // write must never replace a later edit, deletion or clear by a different
+    // instance. No extra journal write or directory scan is needed.
+    fn staging(path: &Path, previous: &[u8]) -> PathBuf {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        previous.hash(&mut h);
+        path.with_extension(format!("json.lito-{:016x}.tmp", h.finish()))
+    }
+    fn resume(path: &Path) -> io::Result<(Self, PathBuf)> {
+        let (current, tmp) = match fs::read(path) {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+                Self::staging(path, &bytes),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (Self::default(), Self::staging(path, &[]))
+            }
+            Err(e) => return Err(e),
+        };
+        // Called under the history mutex. Only finish a complete write with
+        // the terminating newline produced by atomic_at, never a symlink.
+        if let Ok(meta) = fs::symlink_metadata(&tmp)
+            && meta.is_file()
+            && let Ok(next) = fs::read(&tmp)
+            && next.starts_with(b"{\n  \"recent\": [")
+            && next.ends_with(b"\n}\n")
+            && let Ok(saved) = serde_json::from_slice::<Self>(&next)
+            && saved.recent.len() <= 500
+            && saved.recent.iter().all(|e| !e.path.as_os_str().is_empty())
+        {
+            fs::rename(&tmp, path)?;
+            return Ok((saved, Self::staging(path, &next)));
+        }
+        Ok((current, tmp))
+    }
+    fn startup(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let _guard = Guard::get(path)?;
+        Self::resume(path).map(|(history, _)| history)
+    }
 }
 
+struct Pending {
+    change: Change,
+    // Do not reinsert a book removed by another window while this window
+    // was still reading it. A deliberate new open starts a new visit.
+    replacing: bool,
+}
 pub struct Library {
     pub path: PathBuf,
     pub data: History,
-    pending: Vec<Change>,
+    pending: Vec<Pending>,
 }
 impl Library {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            data: History::read(&path).unwrap_or_default(),
+            data: History::startup(&path)
+                .or_else(|_| History::read(&path))
+                .unwrap_or_default(),
             path,
             pending: Vec::new(),
         }
@@ -190,13 +240,20 @@ impl Library {
         }
     }
     pub fn edit(&mut self, op: Change) {
+        let mut replacing = matches!(&op, Change::Book(b) if self.data.find(&b.path).is_some());
         self.data.apply(op.clone());
-        self.pending.retain(|p| match (&op, p) {
+        self.pending.retain(|p| match (&op, &p.change) {
             (Change::Clear, _) => false,
-            (Change::Book(a), Change::Book(b)) => !same(&a.path, &b.path),
+            (Change::Book(a), Change::Book(b)) if same(&a.path, &b.path) => {
+                replacing = p.replacing;
+                false
+            }
             (_, _) => true,
         });
-        self.pending.push(op);
+        self.pending.push(Pending {
+            change: op,
+            replacing,
+        });
     }
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
@@ -207,15 +264,16 @@ impl Library {
         }
         #[cfg(windows)]
         let _guard = Guard::get(&self.path)?;
-        let mut merged = History::read(&self.path)?;
+        let (mut merged, tmp) = History::resume(&self.path)?;
         let mut changed = false;
-        for op in &self.pending {
+        for edit in &self.pending {
+            let op = &edit.change;
             // Two windows may checkpoint in the opposite order to the
             // actual reading actions. Check under the lock, including retries.
             if let Change::Book(entry) = op
-                && merged
-                    .find(&entry.path)
-                    .is_some_and(|saved| saved.progress_us > entry.progress_us)
+                && merged.find(&entry.path).map_or(edit.replacing, |saved| {
+                    saved.progress_us > entry.progress_us
+                })
             {
                 continue;
             }
@@ -223,7 +281,11 @@ impl Library {
             changed = true;
         }
         if changed {
-            atomic(&self.path, &merged)?;
+            match atomic_at(&self.path, &tmp, &merged) {
+                // Leave incomplete or unrecognised files untouched.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => atomic(&self.path, &merged)?,
+                result => result?,
+            }
         }
         self.data = merged;
         self.pending.clear();
@@ -272,10 +334,13 @@ impl Drop for Guard {
 
 pub fn atomic(path: &Path, data: &impl Serialize) -> io::Result<()> {
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), now()));
+    atomic_at(path, &tmp, data)
+}
+fn atomic_at(path: &Path, tmp: &Path, data: &impl Serialize) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(&tmp)?;
+        .open(tmp)?;
     let write = (|| -> io::Result<()> {
         {
             let mut writer = io::BufWriter::new(&mut file);
@@ -285,10 +350,10 @@ pub fn atomic(path: &Path, data: &impl Serialize) -> io::Result<()> {
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        fs::rename(tmp, path)
     })();
     if let Err(e) = write {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(e);
     }
 
@@ -386,5 +451,55 @@ impl Config {
             w,
             h,
         )
+    }
+}
+
+#[cfg(test)]
+mod interrupted_write_tests {
+    use super::*;
+    use crate::tests::Temp;
+    fn example(page: usize) -> History {
+        History {
+            recent: vec![Entry {
+                path: "book.pdf".into(),
+                position: Position {
+                    page,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        }
+    }
+    #[test]
+    fn complete_history_write_survives_interruption_before_rename() {
+        let t = Temp::new();
+        let file = t.0.join("history.json");
+        for page in [2, 5] {
+            let previous = fs::read(&file).unwrap_or_default();
+            let temp = History::staging(&file, &previous);
+            atomic(&temp, &example(page)).unwrap();
+            let lib = Library::new(file.clone());
+            assert_eq!(lib.data.recent[0].position.page, page);
+            assert!(!temp.exists());
+            assert_eq!(History::read(&file).unwrap().recent[0].position.page, page);
+        }
+    }
+    #[test]
+    fn interrupted_write_cannot_rollback_a_clear_or_load_partial_json() {
+        let t = Temp::new();
+        let file = t.0.join("history.json");
+        atomic(&file, &example(3)).unwrap();
+        let stale = History::staging(&file, &fs::read(&file).unwrap());
+        atomic(&stale, &example(4)).unwrap();
+        atomic(&file, &History::default()).unwrap();
+        let incomplete = History::staging(&file, &fs::read(&file).unwrap());
+        fs::write(&incomplete, b"{\n  \"recent\": [{").unwrap();
+        let mut lib = Library::new(file.clone());
+        assert!(lib.data.recent.is_empty());
+        lib.edit(Change::Book(example(6).recent.remove(0)));
+        lib.flush().unwrap();
+        assert_eq!(History::read(&file).unwrap().recent[0].position.page, 6);
+        assert_eq!(fs::read(&incomplete).unwrap(), b"{\n  \"recent\": [{");
+        assert!(stale.exists());
     }
 }

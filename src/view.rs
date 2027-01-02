@@ -657,8 +657,14 @@ impl View {
                 (r.w, r.h)
             } else if r.w <= 1760 {
                 (r.w, 960)
+            } else if r.w <= 2048 {
+                // A full-width HD strip visits the PDF interpreter once.
+                // Two strips cover a typical 1080p viewport in at most 10 MiB.
+                (r.w, 640)
             } else {
-                (1024, 960)
+                // Three rows cover 4K height plus a short scroll even when
+                // the visible pixels already exhaust the read-ahead budget.
+                (1024, 864)
             };
             let mut y = (vis.y - r.y) / th * th;
             while y < vis.bottom() - r.y {
